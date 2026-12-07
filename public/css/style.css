@@ -1977,8 +1977,8 @@ body.cal-dragging { user-select: none; cursor: grabbing; }
 .dmodal-title { margin: 0 0 4px; font-size: 17px; color: var(--ink); }
 .dmodal-hint { margin: 2px 0 8px; font-size: 12.5px; color: var(--meta); }
 .dmodal-form { display: flex; flex-direction: column; gap: 10px; }
-.dmodal-form input, .dmodal-form select { width: 100%; font-size: 15px; }
-.dmodal-form textarea { width: 100%; font-size: 15px; resize: vertical; }
+.dmodal-form input, .dmodal-form select, .dmodal-form textarea { width: 100%; font-size: 15px; }
+.dmodal-form textarea { resize: vertical; min-height: 72px; }
 /* confirmModal 的说明可能是多行清单（级联重算预览），保留换行 */
 .confirm-modal .dmodal-hint { white-space: pre-line; }
 .dmodal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 6px; }
