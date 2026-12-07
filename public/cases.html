@@ -18,10 +18,11 @@
 <body>
 <!-- 顶栏与快录条由 js/nav.js 运行时注入，本页不写。 -->
 <main class="page">
-  <div class="pagehead">
+  <div class="pagehead with-cta">
     <h1 class="page-title">案件</h1>
     <!-- #subtitle 由 cases.js 写成「N 件 · N 件死线逾期 · …」的期限体检行（0 值不显示） -->
     <p class="page-sub" id="subtitle">加载中……</p>
+    <p class="pagehead-cta"><a class="btn small" href="/api/export/cases.md">导出全部</a></p>
   </div>
 
   <!-- 检索工具条：常显（规格 §03.D：桌面筛选条不做门） -->

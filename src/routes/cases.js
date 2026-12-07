@@ -22,8 +22,19 @@ import { procedures, stagesOf, tasksForStage } from '../lib/vocab.js';
 import { criminalFieldKeys, validateCriminalFields } from '../lib/case-fields.js';
 import { missingConditions, conditionChangePreview, reconcileConditions, RULES, recomputeForDeadline, enrichDeadlineRow } from '../lib/engine.js';
 import { computeElapsed } from '../lib/elapsed.js';
+import {
+  contentDisposition,
+  exportFilename,
+  loadCaseExportBundle,
+  renderAllCasesMarkdown,
+  renderSingleCaseMarkdown,
+} from '../lib/case-export-md.js';
+import { fileURLToPath } from 'node:url';
 
 const FILES_ROOT = process.env.ANJIAN_FILES_ROOT || '';
+const APP_VERSION = JSON.parse(
+  fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../../package.json'), 'utf8')
+).version;
 // 桌面版外壳会带上这个标记：文件根的位置由用户在应用菜单里选，页面据此给出指引。
 // 只回一个布尔值，文件根的绝对路径仍然不出后端。
 const DESKTOP = process.env.ANJIAN_DESKTOP === '1';
@@ -465,6 +476,28 @@ r.post('/cases/batch-type', (req, res) => {
     }
   });
   res.json({ updated, unchanged, case_type: caseType });
+});
+
+r.get('/cases/:id/export.md', (req, res) => {
+  const bundle = loadCaseExportBundle(db, req.params.id);
+  if (!bundle) return res.status(404).json({ error: '案件不存在' });
+  const exportedAt = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+  const body = renderSingleCaseMarkdown({ version: APP_VERSION, exportedAt, bundle });
+  const filename = exportFilename(bundle.case.name);
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader('Content-Disposition', contentDisposition(filename));
+  res.send(body);
+});
+
+r.get('/export/cases.md', (req, res) => {
+  const ids = db.prepare('SELECT id FROM cases ORDER BY name COLLATE NOCASE, id').all().map((row) => row.id);
+  const cases = ids.map((id) => loadCaseExportBundle(db, id)).filter(Boolean);
+  const exportedAt = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+  const body = renderAllCasesMarkdown({ version: APP_VERSION, exportedAt, cases });
+  const filename = exportFilename('全部');
+  res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+  res.setHeader('Content-Disposition', contentDisposition(filename));
+  res.send(body);
 });
 
 r.get('/cases/:id', (req, res) => {

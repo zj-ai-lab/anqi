@@ -27,6 +27,8 @@ await mountNav();
 const id = new URLSearchParams(location.search).get('id');
 // F18：缺 id 立即跳回列表并中止模块执行（ESM 顶层不能 return，用 throw 阻断后续 /api/meta、/api/cases/null 脏请求与错误 toast）
 if (!id) { location.replace('/cases.html'); throw new Error('case.html: 缺 id 参数，已跳回案件列表'); }
+const exportLink = document.getElementById('case-export-md');
+if (exportLink) exportLink.href = `/api/cases/${encodeURIComponent(id)}/export.md`;
 
 function arrangeCaseLayout() {
   const layout = document.getElementById('case-layout');
