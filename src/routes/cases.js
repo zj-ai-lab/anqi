@@ -47,6 +47,7 @@ export function validateClosedOn(value, acceptedAt) {
  * 按最终状态整理 closed_on：
  * - 离开已结 → 清空
  * - 进入已结且未给日期 → 默认今天
+ * - 已结案件显式提交空串 → 400（不得静默改成今天）
  * - 只有最终状态是已结才允许写结案日期
  * 返回 { closed_on } 或 { error }。
  */
@@ -58,17 +59,17 @@ export function resolveClosedOn({ currentStatus, nextStatus, acceptedAt, request
     if (hasRequested && requested) return { error: '只有已结案件可填写结案日期' };
     return { closed_on: undefined };
   }
-  const value = hasRequested && requested ? requested : (currentStatus === 'closed' && !hasRequested ? undefined : todayCN());
-  if (value === undefined) return { closed_on: undefined };
-  if (!value) {
-    const fallback = todayCN();
-    const err = validateClosedOn(fallback, acceptedAt);
+  if (hasRequested) {
+    if (!requested) return { error: '已结案件须填写结案日期' };
+    const err = validateClosedOn(requested, acceptedAt);
     if (err) return { error: err };
-    return { closed_on: fallback };
+    return { closed_on: requested };
   }
-  const err = validateClosedOn(value, acceptedAt);
+  if (currentStatus === 'closed') return { closed_on: undefined };
+  const today = todayCN();
+  const err = validateClosedOn(today, acceptedAt);
   if (err) return { error: err };
-  return { closed_on: value };
+  return { closed_on: today };
 }
 
 function normalizeCaseTitle(value) {
@@ -321,11 +322,7 @@ r.post('/cases', (req, res) => {
     hasRequested: Object.hasOwn(b, 'closed_on'),
   });
   if (closedResolved.error) return res.status(400).json({ error: closedResolved.error });
-  const closedOn = status === 'closed' ? (closedResolved.closed_on || todayCN()) : '';
-  if (status === 'closed') {
-    const closedErr = validateClosedOn(closedOn, b.accepted_at || '');
-    if (closedErr) return res.status(400).json({ error: closedErr });
-  }
+  const closedOn = closedResolved.closed_on === undefined ? '' : closedResolved.closed_on;
   const reconsiderationPrecondition = Object.hasOwn(b, 'reconsideration_precondition')
     ? b.reconsideration_precondition : 'unknown';
   if (!validatePrecondition(reconsiderationPrecondition)) return res.status(400).json({ error: 'reconsideration_precondition 须为 yes/no/unknown' });
@@ -517,6 +514,14 @@ r.patch('/cases/:id', (req, res) => {
   });
   if (closedResolved.error) return res.status(400).json({ error: closedResolved.error });
   if (closedResolved.closed_on !== undefined) b.closed_on = closedResolved.closed_on;
+  // 仍已结、只改收案日时：用库里现有结案日做「不早于」校验
+  if (nextStatus === 'closed' && 'accepted_at' in b && !Object.hasOwn(b, 'closed_on')) {
+    const existingClosedOn = c.closed_on || '';
+    if (existingClosedOn) {
+      const acceptedErr = validateClosedOn(existingClosedOn, nextAccepted);
+      if (acceptedErr) return res.status(400).json({ error: acceptedErr });
+    }
+  }
 
   const conditionChanged = ['procedure', 'crime_type', 'trial_mode', 'case_nature', 'custody_status'].some(f => f in b && b[f] !== c[f]);
   const reconsiderationChanged = 'reconsideration_precondition' in b && b.reconsideration_precondition !== c.reconsideration_precondition;

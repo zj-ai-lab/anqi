@@ -210,15 +210,21 @@ document.getElementById('c-status').addEventListener('change', async (e) => {
   if (v === bundle.case.status) return;
   // 结案改走结案日期弹层；搁置仍 confirm。取消则还原下拉，不停在假状态。
   if (v === 'closed') {
+    const closedField = {
+      key: 'closed_on', label: '结案日期', value: todayStr(), required: true, type: 'date', max: todayStr(),
+    };
+    if (bundle.case.accepted_at) closedField.min = bundle.case.accepted_at;
     const value = await datePrompt({
       title: '确认结案',
       hint: '案件会从默认的在办列表消失（列表页可筛选找回）。',
-      fields: [
-        { key: 'closed_on', label: '结案日期', value: todayStr(), required: true, type: 'date', max: todayStr() },
-      ],
+      fields: [closedField],
     });
     if (!value) { e.target.value = bundle.case.status; return; }
-    await patchCase({ status: 'closed', closed_on: value.closed_on }, '状态已变更 ✓');
+    try {
+      await patchCase({ status: 'closed', closed_on: value.closed_on }, '状态已变更 ✓');
+    } catch {
+      e.target.value = bundle.case.status;
+    }
     return;
   }
   if (v !== 'active'

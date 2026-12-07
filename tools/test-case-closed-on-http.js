@@ -108,6 +108,28 @@ try {
   assert.equal(editDate.response.status, 200);
   assert.equal(editDate.json.closed_on, '2023-04-01');
 
+  const clearClosedOn = await request(`/api/cases/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ closed_on: '' }),
+  });
+  assert.equal(clearClosedOn.response.status, 400);
+  assert.match(clearClosedOn.json.error, /须填写结案日期/);
+  assert.equal((await request(`/api/cases/${id}`)).json.case.closed_on, '2023-04-01', '清空结案日不得落库');
+
+  const lateAccepted = await request(`/api/cases/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ accepted_at: '2023-05-01' }),
+  });
+  assert.equal(lateAccepted.response.status, 400);
+  assert.match(lateAccepted.json.error, /收案日期/);
+
+  const leaveAgain = await request(`/api/cases/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status: 'active' }),
+  });
+  assert.equal(leaveAgain.response.status, 200);
+  assert.equal(leaveAgain.json.closed_on, '', '离开已结后 closed_on 须清空');
+
   const createdClosed = await request('/api/cases', {
     method: 'POST',
     body: JSON.stringify({
