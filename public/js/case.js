@@ -5,7 +5,7 @@ import { mountCriminalFields } from './criminal-fields.js';
 // 设计体系 v2「一个骨架 · 三种材质」：面板 .panel/.p-head/.p-foot、期限跑道（母题）、
 // 待办 .todo-row、款项 .pay-row、时间线 .tl-*。样式一律走 css/style.css 的类，不写内联样式
 // （唯一例外：跑道时间轴的百分比几何 —— 颜色仍走 var()）。
-import { api, el, toast, SEV_LABEL, STATUS_LABEL, todayStr } from './api.js';
+import { api, el, toast, CASE_STATUS_LABEL, SEV_LABEL, STATUS_LABEL, feeStatusText, todayStr } from './api.js';
 import { mountNav } from './nav.js';
 import { stepper, feeBar } from './charts.js';
 import { datePrompt } from './dateedit.js';
@@ -206,8 +206,12 @@ function revealRecordForm(formId) {
 document.getElementById('task-add-shortcut').addEventListener('click', () => revealRecordForm('task-form'));
 document.getElementById('log-add-shortcut').addEventListener('click', () => revealRecordForm('log-form'));
 
+<<<<<<< HEAD
 const CASE_STATUS_LABEL = { active: '在办', shelved: '搁置', closed: '已结' };
 document.getElementById('c-status').addEventListener('change', async (e) => {
+=======
+document.getElementById('c-status').addEventListener('change', (e) => {
+>>>>>>> 1c60958 (fix: export ledger fees/shares/labels from the same case-page sources (#82))
   const v = e.target.value;
   if (v === bundle.case.status) return;
   // 结案改走结案日期弹层；搁置仍 confirm。取消则还原下拉，不停在假状态。
@@ -2157,8 +2161,7 @@ async function focusFileCandidates(rel) {
 function feeLinkOption(fee) {
   const amount = fee.amount == null ? '金额待定' : `¥${Number(fee.amount).toLocaleString('zh-CN')}`;
   const condition = fee.due_on || fee.node || '未设付款条件';
-  const status = fee.status === 'paid' ? '已收' : fee.status === 'waived' ? (fee.voided ? '已作废' : '减免') : '待收';
-  return `#${fee.id} · ${fee.label} · ${amount} · ${condition} · ${status}`;
+  return `#${fee.id} · ${fee.label} · ${amount} · ${condition} · ${feeStatusText(fee)}`;
 }
 
 async function linkCandidateFee(candidate) {

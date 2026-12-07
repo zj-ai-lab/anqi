@@ -1,19 +1,26 @@
-// 案件台账只读 Markdown 导出（#82）。字段顺序与标签集中在此；路由只负责鉴权与取数。
+// 案件台账只读 Markdown 导出（#82）。字段顺序集中在此；标签与资金读面与案件页同源。
 import { eventLabel } from './vocab.js';
 import { todayCN } from './dates.js';
+import { criminalFields } from './case-fields.js';
+import { loadCaseFeesForRead, loadCaseSharesForRead } from './case-money-read.js';
+import {
+  CASE_STATUS_LABEL,
+  PRECONDITION_LABEL,
+  SEV_LABEL,
+  SHARE_DIRECTION_LABEL,
+  STATUS_LABEL,
+  TASK_PRIORITY_LABEL,
+  TASK_STATUS_LABEL,
+  feeCollectionText,
+  feeStatusText,
+  shareStatusText,
+} from '../../public/js/labels.js';
 
 export const EXPORT_FORMAT_VERSION = 1;
 
-export const CASE_STATUS_LABEL = { active: '在办', shelved: '搁置', closed: '已结' };
-export const FEE_STATUS_LABEL = { unpaid: '未收', paid: '已收', waived: '已免' };
-export const SHARE_STATUS_LABEL = { pending: '待分', settled: '已结清', waived: '已免除' };
-export const SHARE_DIRECTION_LABEL = { payable: '应付', receivable: '应收' };
-export const DEADLINE_STATUS_LABEL = { pending: '在追', done: '已完成', missed: '已错过', waived: '已放弃' };
-export const TASK_STATUS_LABEL = { open: '待办', done: '已完成', dropped: '已放弃' };
-export const TASK_PRIORITY_LABEL = { high: '高优先', normal: '一般', low: '低优先' };
-export const SEV_LABEL = { critical: '致命', high: '重要', normal: '一般' };
+const CRIMINAL_BASIC = criminalFields.map((f) => [f.key, f.label]);
 
-/** 基本信息字段顺序：key → 中文标签。closed_on 在尚未迁移的库上可能为空。 */
+/** 基本信息字段顺序：key → 中文标签。与案件页展示字段对齐；空值仍输出行。 */
 export const BASIC_FIELDS = [
   ['name', '案件名'],
   ['case_type', '案件类型'],
@@ -30,6 +37,8 @@ export const BASIC_FIELDS = [
   ['closed_on', '结案日期'],
   ['sol_starts_on', '时效起算'],
   ['folder_path', '工作区'],
+  ['reconsideration_precondition', '复议前置'],
+  ...CRIMINAL_BASIC,
   ['note', '备注'],
 ];
 
@@ -51,6 +60,8 @@ export const PARTICIPANT_COLUMNS = [
 
 export const EVENT_COLUMNS = [
   ['occurred_on', '日期'],
+  ['occurred_time', '开庭时刻'],
+  ['location', '地点'],
   ['type', '类型'],
   ['service_method', '送达方式'],
   ['instrument', '文书'],
@@ -84,6 +95,7 @@ export const WORKLOG_COLUMNS = [
 export const FEE_COLUMNS = [
   ['label', '款项'],
   ['amount', '金额'],
+  ['collection', '收付主体'],
   ['node', '节点'],
   ['due_on', '应付日'],
   ['status', '状态'],
@@ -94,6 +106,7 @@ export const FEE_COLUMNS = [
 export const SHARE_COLUMNS = [
   ['direction', '方向'],
   ['counterpart', '合作对象'],
+  ['fee_label', '来源款项'],
   ['amount', '金额'],
   ['due_month', '应分月'],
   ['status', '状态'],
@@ -131,6 +144,7 @@ function labelOf(map, value) {
 function basicValue(caseRow, key) {
   const raw = caseRow[key];
   if (key === 'status') return labelOf(CASE_STATUS_LABEL, raw);
+  if (key === 'reconsideration_precondition') return labelOf(PRECONDITION_LABEL, raw);
   return raw == null ? '' : String(raw);
 }
 
@@ -182,9 +196,11 @@ export function renderCaseMarkdown(bundle) {
   lines.push('');
   lines.push(mdTable(
     EVENT_COLUMNS.map(([, label]) => label),
-    (bundle.events || []).map((row) => EVENT_COLUMNS.map(([key]) => (
-      key === 'type' ? (eventLabel[row.type] || row.type || '') : (row[key] ?? '')
-    ))),
+    (bundle.events || []).map((row) => EVENT_COLUMNS.map(([key]) => {
+      if (key === 'type') return eventLabel[row.type] || row.type || '';
+      // 送达方式 / 文书：案件页时间线原样展示存储值（下拉已是中文）。
+      return row[key] ?? '';
+    })),
   ));
   lines.push('');
   lines.push('#### 期限');
@@ -195,7 +211,7 @@ export function renderCaseMarkdown(bundle) {
     deadlines.map((row) => [
       row.name ?? '',
       row.due_on ?? '',
-      labelOf(DEADLINE_STATUS_LABEL, row.status),
+      labelOf(STATUS_LABEL, row.status),
       labelOf(SEV_LABEL, row.severity),
       Number(row.is_manual_override) ? '是' : '否',
       row.basis ?? '',
@@ -233,9 +249,10 @@ export function renderCaseMarkdown(bundle) {
     (bundle.fees || []).map((row) => [
       row.label ?? '',
       row.amount == null ? '待定' : row.amount,
+      feeCollectionText(row),
       row.node ?? '',
       row.due_on ?? '',
-      labelOf(FEE_STATUS_LABEL, row.status),
+      feeStatusText(row),
       row.paid_on ?? '',
       row.note ?? '',
     ]),
@@ -261,9 +278,10 @@ export function renderCaseMarkdown(bundle) {
     (bundle.shares || []).map((row) => [
       labelOf(SHARE_DIRECTION_LABEL, row.direction),
       row.counterpart ?? '',
+      row.fee_label ?? '',
       row.amount ?? '',
       row.due_month ?? '',
-      labelOf(SHARE_STATUS_LABEL, row.status),
+      shareStatusText(row),
       row.settled_on ?? '',
       row.note ?? '',
     ]),
@@ -315,6 +333,7 @@ function slugify(name) {
 export function loadCaseExportBundle(db, caseId) {
   const c = db.prepare('SELECT * FROM cases WHERE id = ?').get(caseId);
   if (!c) return null;
+  const money = loadCaseSharesForRead(caseId);
   return {
     case: c,
     contacts: db.prepare('SELECT role, name, phone, org, note FROM contacts WHERE case_id = ? ORDER BY id').all(caseId),
@@ -324,7 +343,7 @@ export function loadCaseExportBundle(db, caseId) {
         WHERE cp.case_id = ? ORDER BY p.name COLLATE NOCASE, cp.id`
     ).all(caseId),
     events: db.prepare(
-      'SELECT occurred_on, type, service_method, instrument, note FROM events WHERE case_id = ? ORDER BY occurred_on, id'
+      'SELECT occurred_on, occurred_time, location, type, service_method, instrument, note FROM events WHERE case_id = ? ORDER BY occurred_on, id'
     ).all(caseId),
     deadlines: db.prepare(
       `SELECT name, due_on, status, severity, is_manual_override, basis, advisory
@@ -337,14 +356,8 @@ export function loadCaseExportBundle(db, caseId) {
     worklog: db.prepare(
       'SELECT worked_on, content, minutes FROM worklog WHERE case_id = ? ORDER BY worked_on DESC, id DESC'
     ).all(caseId),
-    fees: db.prepare(
-      'SELECT label, amount, node, due_on, status, paid_on, note FROM fee_items WHERE case_id = ? ORDER BY id'
-    ).all(caseId),
-    agreements: db.prepare(
-      'SELECT direction, counterpart, rate, flat_amount, note FROM fee_share_agreements WHERE case_id = ? ORDER BY id'
-    ).all(caseId),
-    shares: db.prepare(
-      'SELECT direction, counterpart, amount, due_month, status, settled_on, note FROM fee_shares WHERE case_id = ? ORDER BY id'
-    ).all(caseId),
+    fees: loadCaseFeesForRead(caseId),
+    agreements: money.agreements,
+    shares: money.items,
   };
 }

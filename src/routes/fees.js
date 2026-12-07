@@ -12,6 +12,7 @@ import {
 import { resolveCaseFolderForCase } from '../lib/case-folders.js';
 import { withdrawAcceptedEntityFacts } from '../lib/candidate-facts.js';
 import { fenToYuan, parseMoneyToFen } from '../lib/settlement.js';
+import { feesForCaseReadFromRows } from '../lib/case-money-read.js';
 import {
   SettlementError,
   confirmSettlement,
@@ -234,8 +235,8 @@ r.get('/cases/:id/fees', (req, res) => {
       WHERE f.case_id = ? ORDER BY COALESCE(NULLIF(f.due_on,''),'9999'), f.id`
   ).all(req.params.id);
   const voucherMap = vouchersForFees(rows);
-  const items = rows.map((fee) => ({
-    ...enrichFeeForRead(fee),
+  const items = feesForCaseReadFromRows(rows).map((fee) => ({
+    ...fee,
     vouchers: voucherMap.get(fee.id) || [],
   }));
   const sum = (status) => items

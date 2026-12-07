@@ -101,5 +101,7 @@ export function todayStr() {
   return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
 }
 
-export const SEV_LABEL = { critical: '致命', high: '重要', normal: '一般' };
-export const STATUS_LABEL = { pending: '在追', done: '已完成', missed: '已错过', waived: '已放弃' };
+export {
+  SEV_LABEL, STATUS_LABEL, CASE_STATUS_LABEL, TASK_STATUS_LABEL, TASK_PRIORITY_LABEL,
+  SHARE_DIRECTION_LABEL, PRECONDITION_LABEL, feeStatusText, shareStatusText, feeCollectionText,
+} from './labels.js';
