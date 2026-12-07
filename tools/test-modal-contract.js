@@ -160,10 +160,10 @@ assert.equal(fakeDoc.activeElement, opener, '已关闭的弹层不得在下一�
   const editStart = contacts.indexOf("title: `编辑「${person.name}」`");
   assert.ok(editStart >= 0, 'contacts.js must keep person edit datePrompt');
   const editBlock = contacts.slice(editStart, contacts.indexOf('});', editStart) + 2);
-  assert.match(editBlock, /key:\s*'name'[\s\S]*type:\s*'text'/, '通讯录姓名须 type=text');
-  assert.match(editBlock, /key:\s*'phone'[\s\S]*type:\s*'tel'/, '通讯录电话须 type=tel');
-  assert.match(editBlock, /key:\s*'org'[\s\S]*type:\s*'text'/, '通讯录单位须 type=text');
-  assert.match(editBlock, /key:\s*'note'[\s\S]*type:\s*'textarea'/, '通讯备注册 type=textarea');
+  assert.match(editBlock, /\{\s*key:\s*'name'[^}]*type:\s*'text'/, '通讯录姓名须 type=text');
+  assert.match(editBlock, /\{\s*key:\s*'phone'[^}]*type:\s*'tel'/, '通讯录电话须 type=tel');
+  assert.match(editBlock, /\{\s*key:\s*'org'[^}]*type:\s*'text'/, '通讯录单位须 type=text');
+  assert.match(editBlock, /\{\s*key:\s*'note'[^}]*type:\s*'textarea'/, '通讯录备注须 type=textarea');
   const dateedit = await readFile(new URL('public/js/dateedit.js', root), 'utf8');
   assert.match(dateedit, /type === 'textarea'/, 'datePrompt must render textarea fields');
 }
