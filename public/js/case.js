@@ -206,12 +206,7 @@ function revealRecordForm(formId) {
 document.getElementById('task-add-shortcut').addEventListener('click', () => revealRecordForm('task-form'));
 document.getElementById('log-add-shortcut').addEventListener('click', () => revealRecordForm('log-form'));
 
-<<<<<<< HEAD
-const CASE_STATUS_LABEL = { active: '在办', shelved: '搁置', closed: '已结' };
 document.getElementById('c-status').addEventListener('change', async (e) => {
-=======
-document.getElementById('c-status').addEventListener('change', (e) => {
->>>>>>> 1c60958 (fix: export ledger fees/shares/labels from the same case-page sources (#82))
   const v = e.target.value;
   if (v === bundle.case.status) return;
   // 结案改走结案日期弹层；搁置仍 confirm。取消则还原下拉，不停在假状态。
