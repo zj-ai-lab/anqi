@@ -15,6 +15,7 @@ const {
   FEE_COLUMNS,
   escapeCell,
   exportFilename,
+  exportTimestamp,
   loadCaseExportBundle,
   mdTable,
   renderAllCasesMarkdown,
@@ -144,6 +145,17 @@ assert.match(all, /全部案件（1 件）/);
 
 assert.equal(exportFilename('全部', '2026-05-06'), '案齐台账-全部-20260506.md');
 assert.equal(exportFilename('张三案', '2026-05-06'), '案齐台账-张三案-20260506.md');
+
+// 导出时间与正文日期同写法；复议前置只对行政案件显示（与案件页 isAdminCase 同判定）。
+assert.match(exportTimestamp(new Date('2026-05-06T01:02:03Z')), /^2026-05-06 09:02:03$/);
+assert.match(md, /\| 复议前置 \|  \|/, '非行政案件复议前置留空');
+const adminMd = renderSingleCaseMarkdown({
+  version: '9.9.9-test',
+  exportedAt: '2099-01-01 12:00:00',
+  bundle: { ...bundle, case: { ...bundle.case, case_type: '行政', reconsideration_precondition: 'yes' } },
+});
+assert.match(adminMd, /\| 复议前置 \| 是 \|/, '行政案件复议前置转中文');
+assert.match(md, /\| 款项 \| 金额 \| 收付主体 \| 节点 \| 到期日 \| 状态 \| 收款日 \| 备注 \|/, '款项表头与案件页用词一致');
 
 console.log('export md: structure, labels, exclusions and escaping locked');
 db.close();

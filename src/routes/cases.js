@@ -25,6 +25,7 @@ import { computeElapsed } from '../lib/elapsed.js';
 import {
   contentDisposition,
   exportFilename,
+  exportTimestamp,
   loadCaseExportBundle,
   renderAllCasesMarkdown,
   renderSingleCaseMarkdown,
@@ -481,7 +482,7 @@ r.post('/cases/batch-type', (req, res) => {
 r.get('/cases/:id/export.md', (req, res) => {
   const bundle = loadCaseExportBundle(db, req.params.id);
   if (!bundle) return res.status(404).json({ error: '案件不存在' });
-  const exportedAt = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+  const exportedAt = exportTimestamp();
   const body = renderSingleCaseMarkdown({ version: APP_VERSION, exportedAt, bundle });
   const filename = exportFilename(bundle.case.name);
   res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
@@ -492,7 +493,7 @@ r.get('/cases/:id/export.md', (req, res) => {
 r.get('/export/cases.md', (req, res) => {
   const ids = db.prepare('SELECT id FROM cases ORDER BY name COLLATE NOCASE, id').all().map((row) => row.id);
   const cases = ids.map((id) => loadCaseExportBundle(db, id)).filter(Boolean);
-  const exportedAt = new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false });
+  const exportedAt = exportTimestamp();
   const body = renderAllCasesMarkdown({ version: APP_VERSION, exportedAt, cases });
   const filename = exportFilename('全部');
   res.setHeader('Content-Type', 'text/markdown; charset=utf-8');

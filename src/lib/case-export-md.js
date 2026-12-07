@@ -97,9 +97,9 @@ export const FEE_COLUMNS = [
   ['amount', '金额'],
   ['collection', '收付主体'],
   ['node', '节点'],
-  ['due_on', '应付日'],
+  ['due_on', '到期日'],
   ['status', '状态'],
-  ['paid_on', '实收日'],
+  ['paid_on', '收款日'],
   ['note', '备注'],
 ];
 
@@ -141,10 +141,21 @@ function labelOf(map, value) {
   return map[value] ?? String(value);
 }
 
+// 与 public/js/case.js render() 的 isAdminCase 同一判定。
+function isAdminCase(caseRow) {
+  return String(caseRow.procedure || '').startsWith('行政') || caseRow.case_type === '行政';
+}
+
+/** 导出时间：北京时间 YYYY-MM-DD HH:mm:ss，与正文日期写法一致。 */
+export function exportTimestamp(now = new Date()) {
+  return now.toLocaleString('sv-SE', { timeZone: 'Asia/Shanghai', hour12: false });
+}
+
 function basicValue(caseRow, key) {
   const raw = caseRow[key];
   if (key === 'status') return labelOf(CASE_STATUS_LABEL, raw);
-  if (key === 'reconsideration_precondition') return labelOf(PRECONDITION_LABEL, raw);
+  // 复议前置只对行政案件有意义；案件页对非行政案件不显示，导出留空（行仍保留，结构稳定）。
+  if (key === 'reconsideration_precondition') return isAdminCase(caseRow) ? labelOf(PRECONDITION_LABEL, raw) : '';
   return raw == null ? '' : String(raw);
 }
 
