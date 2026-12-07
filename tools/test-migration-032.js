@@ -8,8 +8,15 @@ import { runMigrations } from '../src/db.js';
 const root = path.resolve('src/migrations');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'anqi-m032-'));
 const before032 = path.join(dir, 'before032');
+const through032 = path.join(dir, 'through032');
 fs.mkdirSync(before032);
-for (const file of fs.readdirSync(root).filter((name) => Number(name.slice(0, 3)) <= 31)) fs.copyFileSync(path.join(root, file), path.join(before032, file));
+fs.mkdirSync(through032);
+for (const file of fs.readdirSync(root).filter((name) => Number(name.slice(0, 3)) <= 31)) {
+  fs.copyFileSync(path.join(root, file), path.join(before032, file));
+}
+for (const file of fs.readdirSync(root).filter((name) => Number(name.slice(0, 3)) <= 32)) {
+  fs.copyFileSync(path.join(root, file), path.join(through032, file));
+}
 
 function assertSchema(db, label) {
   assert.equal(db.pragma('user_version', { simple: true }), 32, `${label}: migration 032 applied`);
@@ -26,7 +33,8 @@ function assertSchema(db, label) {
 try {
   const empty = new Database(':memory:');
   empty.pragma('foreign_keys = ON');
-  runMigrations(empty);
+  // 只跑到 032：后续 migration 会抬高 user_version，不能写死「空库=32」却对着全量目录验。
+  runMigrations(empty, through032);
   assertSchema(empty, 'empty database');
   empty.close();
 
@@ -37,7 +45,7 @@ try {
   assert.equal(existing.pragma('user_version', { simple: true }), 31);
   const caseId = existing.prepare("INSERT INTO cases (name) VALUES ('张三案')").run().lastInsertRowid;
   existing.prepare("INSERT INTO worklog (case_id,worked_on,content) VALUES (?,?,'存量日志')").run(caseId, '2099-01-01');
-  runMigrations(existing, root);
+  runMigrations(existing, through032);
   assertSchema(existing, 'v31 database');
   assert.equal(existing.prepare('SELECT COUNT(*) AS n FROM cases').get().n, 1, 'v31 data preserved');
   assert.equal(existing.prepare('SELECT content FROM worklog').get().content, '存量日志');

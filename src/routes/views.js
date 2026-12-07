@@ -96,7 +96,7 @@ r.get('/stats', (req, res) => {
   const byCause = all("SELECT COALESCE(NULLIF(cause,''),'未填') AS k, COUNT(*) c FROM cases GROUP BY k ORDER BY c DESC, k");
   const byStage = all("SELECT stage AS k, COUNT(*) c FROM cases WHERE status='active' GROUP BY k ORDER BY c DESC, k");
   const closedThisYear = one(
-    "SELECT COUNT(*) c FROM cases WHERE status='closed' AND substr(COALESCE(updated_at,created_at),1,4) = ?", year).c;
+    "SELECT COUNT(*) c FROM cases WHERE status='closed' AND substr(closed_on,1,4) = ?", year).c;
 
   // ── 近 6 个月收结案趋势（含本月）。月份在 JS 里生成，SQL 只做归并 ──
   const months = [];
@@ -109,7 +109,7 @@ r.get('/stats', (req, res) => {
   const opened = monthMap(all(
     "SELECT substr(COALESCE(NULLIF(accepted_at,''),created_at),1,7) AS k, COUNT(*) c FROM cases GROUP BY k"));
   const closed = monthMap(all(
-    "SELECT substr(COALESCE(updated_at,created_at),1,7) AS k, COUNT(*) c FROM cases WHERE status='closed' GROUP BY k"));
+    "SELECT substr(closed_on,1,7) AS k, COUNT(*) c FROM cases WHERE status='closed' AND closed_on != '' GROUP BY k"));
   const paidByMonth = monthMap(all(
     `SELECT substr(f.paid_on,1,7) AS k, SUM(f.amount) c FROM fee_items f
       WHERE f.status='paid' AND f.paid_on IS NOT NULL AND f.paid_on != '' AND ${ownFee} GROUP BY k`));
