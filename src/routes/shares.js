@@ -5,6 +5,7 @@ import { todayCN, isDate } from '../lib/dates.js';
 import { computeShare } from '../lib/share.js';
 import { fenToYuan, normalizeSettlementFormula } from '../lib/settlement.js';
 import { enrichShareAgreementForRead } from '../lib/settlement-service.js';
+import { loadCaseSharesForRead } from '../lib/case-money-read.js';
 import { participantForCase } from './people.js';
 import {
   findActiveAgreementConflict,
@@ -291,14 +292,7 @@ function referenceId(value, reference, label) {
 r.get('/cases/:id/shares', (req, res) => {
   const c = db.prepare('SELECT id FROM cases WHERE id = ?').get(req.params.id);
   if (!c) return res.status(404).json({ error: '案件不存在' });
-  const agreements = db.prepare('SELECT * FROM fee_share_agreements WHERE case_id = ? ORDER BY id')
-    .all(c.id).map((agreement) => enrichShareAgreementForRead(agreement));
-  const items = db.prepare(
-    `SELECT s.*, fi.label AS fee_label FROM fee_shares s
-       LEFT JOIN fee_items fi ON fi.id = s.fee_item_id
-       WHERE s.case_id = ? AND s.is_void = 0 AND s.cancelled_at = ''
-       ORDER BY s.status = 'pending' DESC, s.due_month, s.id`
-  ).all(c.id);
+  const { agreements, items } = loadCaseSharesForRead(c.id);
   const pending = items.filter((x) => x.status === 'pending');
   res.json({
     agreements,

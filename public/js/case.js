@@ -5,7 +5,7 @@ import { mountCriminalFields } from './criminal-fields.js';
 // 设计体系 v2「一个骨架 · 三种材质」：面板 .panel/.p-head/.p-foot、期限跑道（母题）、
 // 待办 .todo-row、款项 .pay-row、时间线 .tl-*。样式一律走 css/style.css 的类，不写内联样式
 // （唯一例外：跑道时间轴的百分比几何 —— 颜色仍走 var()）。
-import { api, el, toast, SEV_LABEL, STATUS_LABEL, todayStr } from './api.js';
+import { api, el, toast, CASE_STATUS_LABEL, SEV_LABEL, STATUS_LABEL, feeStatusText, todayStr } from './api.js';
 import { mountNav } from './nav.js';
 import { stepper, feeBar } from './charts.js';
 import { datePrompt } from './dateedit.js';
@@ -27,6 +27,8 @@ await mountNav();
 const id = new URLSearchParams(location.search).get('id');
 // F18：缺 id 立即跳回列表并中止模块执行（ESM 顶层不能 return，用 throw 阻断后续 /api/meta、/api/cases/null 脏请求与错误 toast）
 if (!id) { location.replace('/cases.html'); throw new Error('case.html: 缺 id 参数，已跳回案件列表'); }
+const exportLink = document.getElementById('case-export-md');
+if (exportLink) exportLink.href = `/api/cases/${encodeURIComponent(id)}/export.md`;
 
 function arrangeCaseLayout() {
   const layout = document.getElementById('case-layout');
@@ -204,7 +206,6 @@ function revealRecordForm(formId) {
 document.getElementById('task-add-shortcut').addEventListener('click', () => revealRecordForm('task-form'));
 document.getElementById('log-add-shortcut').addEventListener('click', () => revealRecordForm('log-form'));
 
-const CASE_STATUS_LABEL = { active: '在办', shelved: '搁置', closed: '已结' };
 document.getElementById('c-status').addEventListener('change', async (e) => {
   const v = e.target.value;
   if (v === bundle.case.status) return;
@@ -2155,8 +2156,7 @@ async function focusFileCandidates(rel) {
 function feeLinkOption(fee) {
   const amount = fee.amount == null ? '金额待定' : `¥${Number(fee.amount).toLocaleString('zh-CN')}`;
   const condition = fee.due_on || fee.node || '未设付款条件';
-  const status = fee.status === 'paid' ? '已收' : fee.status === 'waived' ? (fee.voided ? '已作废' : '减免') : '待收';
-  return `#${fee.id} · ${fee.label} · ${amount} · ${condition} · ${status}`;
+  return `#${fee.id} · ${fee.label} · ${amount} · ${condition} · ${feeStatusText(fee)}`;
 }
 
 async function linkCandidateFee(candidate) {
