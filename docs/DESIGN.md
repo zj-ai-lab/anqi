@@ -392,6 +392,7 @@ due_on = roll(count(occurred_on, rule), holidays, rule.roll)
 - `/internal/*`（受信任自动化使用，`X-Anjian-Key`）：`GET /internal/digest`（结构化 JSON：临期/❓缺口/停滞案件/今日开庭）· `GET /internal/cases/byname/:name`（单案全景 + 最近已结待办 + L2 推荐裁决摘要，供自动化避免重复建议）· `POST /internal/inbox`（异步 LLM 任务建议只能投这里，不能直写正式表；服务端按 intent + state 幂等，响应中的 `created=true` 才计入“新增”）。`deadline` 不在新写入白名单。**1.4 不扩张此面：公式 revision、fee plan、preview/confirm、snapshot 与 correction 均无 `/internal` 路由，也不进入 inbox/quick。**
 - **`case` CLI**（Mac/容器通用，薄封装 REST；legal CLI 同款分发模式）：
   `case list` · `case due` · `case show <案件名>` · `case event/deadline/task/log` · `case task-done <id>` · `case inbox` / `case inbox-accept|inbox-decline <id>` · `case fees` / `case fee-paid <id>` · `case shares` / `case share-done <id>` · `case types`。
+- **案件台账只读导出（Markdown）**：`GET /api/cases/:id/export.md`（单案）、`GET /api/export/cases.md`（全部案件，一个文件带目录）。只读；字段文案与款项 / 分成读面与案件页同源。不导出：期限引擎计算过程、参考期限（`advisory`）、AI 候选与未确认内容、案件文件；已作废（`is_void`）或已撤销（`cancelled_at`）的分成也不在其中。响应为 `text/markdown` 附件，文件头含「导出格式版本」。
 
 ## 8. LLM 集成（三层，可靠性递减、智能递增）
 
