@@ -52,6 +52,7 @@ CREATE TABLE cases (
   stage_entered_at TEXT,              -- 进入当前阶段日 → 「停留 N 天」信号（D6）
   status TEXT NOT NULL DEFAULT 'active',  -- active|shelved|closed（shelved 语义同 registry）
   accepted_at TEXT,                   -- 收案日
+  closed_on TEXT NOT NULL DEFAULT '', -- 结案日 YYYY-MM-DD；已结必填，离开已结清空；收结案统计按它归属（migration 033）
   folder_path TEXT,                   -- ANJIAN_FILES_ROOT 下的案件工作区：「名称」或「分组/名称」
   note TEXT,
   created_at TEXT, updated_at TEXT
