@@ -26,10 +26,10 @@ function personRow(person) {
         const value = await datePrompt({
           title: `编辑「${person.name}」`,
           fields: [
-            { key: 'name', label: '姓名', value: person.name, required: true },
-            { key: 'phone', label: '电话', value: person.phone },
-            { key: 'org', label: '律所 / 单位', value: person.org },
-            { key: 'note', label: '备注', value: person.note },
+            { key: 'name', label: '姓名', value: person.name, required: true, type: 'text' },
+            { key: 'phone', label: '电话', value: person.phone, type: 'tel' },
+            { key: 'org', label: '律所 / 单位', value: person.org, type: 'text' },
+            { key: 'note', label: '备注', value: person.note, type: 'textarea' },
           ],
         });
         if (!value) return;
