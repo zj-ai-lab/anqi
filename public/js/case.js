@@ -205,15 +205,34 @@ document.getElementById('task-add-shortcut').addEventListener('click', () => rev
 document.getElementById('log-add-shortcut').addEventListener('click', () => revealRecordForm('log-form'));
 
 const CASE_STATUS_LABEL = { active: '在办', shelved: '搁置', closed: '已结' };
-document.getElementById('c-status').addEventListener('change', (e) => {
+document.getElementById('c-status').addEventListener('change', async (e) => {
   const v = e.target.value;
-  // 结案/搁置会让案件从默认在办列表消失——跟阶段切换同级，要确认；取消则还原下拉，不停在假状态
-  if (v !== bundle.case.status && v !== 'active'
+  if (v === bundle.case.status) return;
+  // 结案改走结案日期弹层；搁置仍 confirm。取消则还原下拉，不停在假状态。
+  if (v === 'closed') {
+    const closedField = {
+      key: 'closed_on', label: '结案日期', value: todayStr(), required: true, type: 'date', max: todayStr(),
+    };
+    if (bundle.case.accepted_at) closedField.min = bundle.case.accepted_at;
+    const value = await datePrompt({
+      title: '确认结案',
+      hint: '案件会从默认的在办列表消失（列表页可筛选找回）。',
+      fields: [closedField],
+    });
+    if (!value) { e.target.value = bundle.case.status; return; }
+    try {
+      await patchCase({ status: 'closed', closed_on: value.closed_on }, '状态已变更 ✓');
+    } catch {
+      e.target.value = bundle.case.status;
+    }
+    return;
+  }
+  if (v !== 'active'
       && !confirm(`把案件状态改为「${CASE_STATUS_LABEL[v]}」？它会从默认的在办列表消失（列表页可筛选找回）。`)) {
     e.target.value = bundle.case.status;
     return;
   }
-  patchCase({ status: v }, '状态已变更 ✓');
+  await patchCase({ status: v }, '状态已变更 ✓');
 });
 
 document.getElementById('edit-form').addEventListener('submit', async (e) => {
@@ -1538,7 +1557,7 @@ const FIELD_CN = {
   // cases
   name: '案件名', case_no: '案号', cause: '案由', court: '法院', client: '我方当事人',
   client_role: '我方地位', opponent: '对方', case_type:'案件类型', procedure: '程序', stage: '阶段',
-  stage_entered_at: '进入阶段时间', status: '状态', accepted_at: '收案日', folder_path: '工作区',
+  stage_entered_at: '进入阶段时间', status: '状态', accepted_at: '收案日', closed_on: '结案日', folder_path: '工作区',
   sol_starts_on: '时效起算', note: '备注', legalrag_url: 'LegalRAG 链接', crime_type: '作案类型',
   reconsideration_precondition: '复议前置',
   trial_mode: '审理程序', case_nature: '案件性质', custody_status: '强制措施', case_side: '我方立场',
@@ -1726,14 +1745,19 @@ function render() {
   const sd = document.getElementById('c-stagedays');
   sd.replaceChildren(c.stage_days == null ? '阶段起算日待补' : `本阶段已停留 ${c.stage_days} 天`);
   if (c.stage_days > 30) sd.append(el('span', { class: 'chip c-amber' }, '偏久 · 考虑推进或核对状态'));
+  if (c.status === 'closed' && c.closed_on) {
+    sd.append(el('span', { class: 'meta' }, ` · 结案日 ${c.closed_on}`));
+  }
   const sourceInfo = document.getElementById('case-source-info');
   sourceInfo.hidden = !c.note;
   document.getElementById('case-source-text').textContent = c.note || '';
 
   const ef = document.getElementById('edit-form');
-  for (const f of ['name', 'case_type', 'case_no', 'cause', 'court', 'client', 'client_role', 'opponent', 'accepted_at', 'note', 'legalrag_url', 'reconsideration_precondition']) {
+  for (const f of ['name', 'case_type', 'case_no', 'cause', 'court', 'client', 'client_role', 'opponent', 'accepted_at', 'closed_on', 'note', 'legalrag_url', 'reconsideration_precondition']) {
     if (ef.elements[f]) ef.elements[f].value = c[f] || '';
   }
+  const closedOnField = document.getElementById('closed-on-field');
+  if (closedOnField) closedOnField.hidden = c.status !== 'closed';
   const preconditionField = document.getElementById('reconsideration-precondition-field');
   preconditionField.hidden = !isAdminCase;
   efProc.value = c.procedure;

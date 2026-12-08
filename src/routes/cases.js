@@ -31,9 +31,46 @@ const DESKTOP = process.env.ANJIAN_DESKTOP === '1';
 import {CASE_TYPES, inferCaseType} from '../../public/js/case-types.js';
 const EDITABLE = [ 'case_type',
   'name', 'case_no', 'cause', 'court', 'client', 'client_role', 'opponent',
-  'procedure', 'stage', 'status', 'accepted_at', 'sol_starts_on', 'note', 'legalrag_url', 'reconsideration_precondition',
+  'procedure', 'stage', 'status', 'accepted_at', 'closed_on', 'sol_starts_on', 'note', 'legalrag_url', 'reconsideration_precondition',
   ...criminalFieldKeys,
 ];
+
+/** 结案日期校验：合法日、不晚于今天；收案日有值时不早于收案日。返回中文错误或 null。 */
+export function validateClosedOn(value, acceptedAt) {
+  if (!isDate(value)) return '结案日期须为 YYYY-MM-DD';
+  if (value > todayCN()) return '结案日期不能晚于今天';
+  if (acceptedAt && isDate(acceptedAt) && value < acceptedAt) return '结案日期不能早于收案日期';
+  return null;
+}
+
+/**
+ * 按最终状态整理 closed_on：
+ * - 离开已结 → 清空
+ * - 进入已结且未给日期 → 默认今天
+ * - 已结案件显式提交空串 → 400（不得静默改成今天）
+ * - 只有最终状态是已结才允许写结案日期
+ * 返回 { closed_on } 或 { error }。
+ */
+export function resolveClosedOn({ currentStatus, nextStatus, acceptedAt, requested, hasRequested }) {
+  if (currentStatus === 'closed' && nextStatus !== 'closed') {
+    return { closed_on: '' };
+  }
+  if (nextStatus !== 'closed') {
+    if (hasRequested && requested) return { error: '只有已结案件可填写结案日期' };
+    return { closed_on: undefined };
+  }
+  if (hasRequested) {
+    if (!requested) return { error: '已结案件须填写结案日期' };
+    const err = validateClosedOn(requested, acceptedAt);
+    if (err) return { error: err };
+    return { closed_on: requested };
+  }
+  if (currentStatus === 'closed') return { closed_on: undefined };
+  const today = todayCN();
+  const err = validateClosedOn(today, acceptedAt);
+  if (err) return { error: err };
+  return { closed_on: today };
+}
 
 function normalizeCaseTitle(value) {
   if (typeof value !== 'string') return null;
@@ -275,6 +312,17 @@ r.post('/cases', (req, res) => {
   const stages = stagesOf(procedure);
   const stage = b.stage && stages.includes(b.stage) ? b.stage : stages[0];
   if (b.accepted_at && !isDate(b.accepted_at)) return res.status(400).json({ error: 'accepted_at 须为 YYYY-MM-DD' });
+  const status = b.status || 'active';
+  if (!['active', 'shelved', 'closed'].includes(status)) return res.status(400).json({ error: 'status 非法' });
+  const closedResolved = resolveClosedOn({
+    currentStatus: 'active',
+    nextStatus: status,
+    acceptedAt: b.accepted_at || '',
+    requested: b.closed_on,
+    hasRequested: Object.hasOwn(b, 'closed_on'),
+  });
+  if (closedResolved.error) return res.status(400).json({ error: closedResolved.error });
+  const closedOn = closedResolved.closed_on === undefined ? '' : closedResolved.closed_on;
   const reconsiderationPrecondition = Object.hasOwn(b, 'reconsideration_precondition')
     ? b.reconsideration_precondition : 'unknown';
   if (!validatePrecondition(reconsiderationPrecondition)) return res.status(400).json({ error: 'reconsideration_precondition 须为 yes/no/unknown' });
@@ -300,11 +348,11 @@ r.post('/cases', (req, res) => {
     }
     const info = withChangeContext({ actor: req.actor }, () => {
       const inserted = db.prepare(
-        `INSERT INTO cases (case_type, name, case_no, cause, court, client, client_role, opponent, procedure, stage, accepted_at, folder_path, note, reconsideration_precondition, ${criminalFieldKeys.join(',')})
-         VALUES (${Array(14 + criminalFieldKeys.length).fill('?').join(',')})`
+        `INSERT INTO cases (case_type, name, case_no, cause, court, client, client_role, opponent, procedure, stage, status, accepted_at, closed_on, folder_path, note, reconsideration_precondition, ${criminalFieldKeys.join(',')})
+         VALUES (${Array(16 + criminalFieldKeys.length).fill('?').join(',')})`
       ).run(
         caseType, caseName, b.case_no || '', b.cause || '', b.court || '', b.client || '', b.client_role || '',
-        b.opponent || '', procedure, stage, b.accepted_at || '', folderPath, b.note || '', reconsiderationPrecondition,
+        b.opponent || '', procedure, stage, status, b.accepted_at || '', closedOn, folderPath, b.note || '', reconsiderationPrecondition,
         ...criminalFieldKeys.map(f => b[f] || '')
       );
       audit(req.actor, 'create', 'case', inserted.lastInsertRowid, `${caseName} workspace=${folderPath}`);
@@ -452,6 +500,29 @@ r.patch('/cases/:id', (req, res) => {
   for (const f of ['accepted_at', 'sol_starts_on']) {
     if (f in b && b[f] && !isDate(b[f])) return res.status(400).json({ error: `${f} 须为 YYYY-MM-DD` });
   }
+  if ('status' in b && !['active', 'shelved', 'closed'].includes(b.status)) {
+    return res.status(400).json({ error: 'status 非法' });
+  }
+  const nextStatus = 'status' in b ? b.status : c.status;
+  const nextAccepted = 'accepted_at' in b ? (b.accepted_at || '') : (c.accepted_at || '');
+  const closedResolved = resolveClosedOn({
+    currentStatus: c.status,
+    nextStatus,
+    acceptedAt: nextAccepted,
+    requested: b.closed_on,
+    hasRequested: Object.hasOwn(b, 'closed_on'),
+  });
+  if (closedResolved.error) return res.status(400).json({ error: closedResolved.error });
+  if (closedResolved.closed_on !== undefined) b.closed_on = closedResolved.closed_on;
+  // 仍已结、只改收案日时：用库里现有结案日做「不早于」校验
+  if (nextStatus === 'closed' && 'accepted_at' in b && !Object.hasOwn(b, 'closed_on')) {
+    const existingClosedOn = c.closed_on || '';
+    if (existingClosedOn) {
+      const acceptedErr = validateClosedOn(existingClosedOn, nextAccepted);
+      if (acceptedErr) return res.status(400).json({ error: acceptedErr });
+    }
+  }
+
   const conditionChanged = ['procedure', 'crime_type', 'trial_mode', 'case_nature', 'custody_status'].some(f => f in b && b[f] !== c[f]);
   const reconsiderationChanged = 'reconsideration_precondition' in b && b.reconsideration_precondition !== c.reconsideration_precondition;
   if (reconsiderationChanged && !validatePrecondition(b.reconsideration_precondition)) {
