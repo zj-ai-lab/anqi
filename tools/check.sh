@@ -31,6 +31,10 @@ console.log('  ok');
 
 
 TMPDIR_CHECK=$(mktemp -d)
+# 没有在命令前显式写 DB_PATH= 的步骤，一律落到这个临时库。test-migration-018/019/020/032、test-im-hub、
+# test-reminder-channel-wecom 会 import src/db.js；不设 DB_PATH 时它打开仓内 data/anjian.db（开发库，
+# 按真实数据对待）并对它跑 migration。在主工作区跑 check 不得碰那份库。
+export DB_PATH="$TMPDIR_CHECK/default.db"
 
 echo "[3/111] 节假日通知解析与 updater 离线校验"
 DB_PATH="$TMPDIR_CHECK/holidays.db" node tools/test-holidays.js
