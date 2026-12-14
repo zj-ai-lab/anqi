@@ -24,6 +24,7 @@ tmp/finance-ui-qa*/
 !public/assets/anjian-192.png
 !public/assets/anjian-512.png
 !public/assets/anjian-maskable-512.png
+!public/assets/glass/*.png
 !docs/images/*.png
 !garden-gpt-image-2/image/*.png
 # Electron 构建产物（electron-builder 输出）

@@ -50,16 +50,42 @@ export function mountNotifications(nav) {
   button.addEventListener('click', (event) => { event.stopPropagation(); const open = dropdown.hidden; dropdown.hidden = !open; button.setAttribute('aria-expanded', String(open)); if (open) refresh(); });
   document.addEventListener('click', (event) => { if (!wrap.contains(event.target)) dropdown.hidden = true; });
   refresh();
-  if (window.EventSource) {
-    const stream = new EventSource('/api/notifications/stream');
-    stream.addEventListener('reminder', (event) => {
-      const row = JSON.parse(event.data); toast(row.title || '有新的提醒');
+  // primary = 本页是持有长连接的「领头页」：系统通知与 ack 只由它做一次，其他页只弹页内提示并刷新铃铛
+  openReminderStream((row, primary) => {
+    toast(row.title || '有新的提醒');
+    if (primary) {
       if (window.Notification?.permission === 'granted') {
         const n = new Notification(row.title || '案齐提醒', { body: row.body || '', tag: `anqi-${row.id}` });
         n.onclick = () => { window.focus(); if (row.case_id) window.location.href = `/case.html?id=${row.case_id}`; };
       }
-      api(`/notifications/${row.id}/ack`, { method: 'POST' }).catch(() => {}); refresh();
-    });
-  }
+      api(`/notifications/${row.id}/ack`, { method: 'POST' }).catch(() => {});
+    }
+    refresh();
+  });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+}
+
+// 同一浏览器里所有案齐页面只开一条提醒长连接。
+// 原因：HTTP/1.1 下浏览器对同一网址最多开 6 条连接；每页各挂一条 SSE，开到第 7 个页面就会一直转圈
+// （2026-12-15 实测复现）。做法：Web Locks 选出一个「领头页」持有 EventSource，收到提醒后经
+// BroadcastChannel 转告其他页；领头页关闭时锁自动释放，由下一个页面接手。不支持这两个 API 的环境照旧每页一条。
+function openReminderStream(onReminder) {
+  if (!window.EventSource) return;
+  const listen = (stream, channel) => stream.addEventListener('reminder', (event) => {
+    const row = JSON.parse(event.data);
+    onReminder(row, true);
+    channel?.postMessage({ type: 'reminder', row });
+  });
+  if (!navigator.locks || !window.BroadcastChannel) {
+    listen(new EventSource('/api/notifications/stream'));
+    return;
+  }
+  const channel = new BroadcastChannel('anjian-notify');
+  channel.addEventListener('message', (event) => {
+    if (event.data?.type === 'reminder') onReminder(event.data.row, false);
+  });
+  // 回调返回一个永不 resolve 的 Promise = 本页存活期间一直持锁；页面关闭/刷新时浏览器自动释放
+  navigator.locks.request('anjian-notify-stream', () => new Promise(() => {
+    listen(new EventSource('/api/notifications/stream'), channel);
+  })).catch(() => { /* 锁不可用（极少数隐私模式）：不开长连接，铃铛仍在打开下拉与切回页面时刷新 */ });
 }

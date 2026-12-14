@@ -2615,6 +2615,8 @@ html .login-card { backdrop-filter: var(--bf); -webkit-backdrop-filter: var(--bf
 .agent-drawer-backdrop { position: fixed; inset: 0; z-index: 76; background: var(--scrim); }
 body.agent-docked { padding-right: min(var(--w-right), 100vw); }
 body.agent-docked .quickbar { right: min(var(--w-right), 100vw); }
+/* 顶栏不随面板停靠收窄：面板从顶栏下方开始（top: --h-top），顶栏保持整宽、菜单项不挪位 */
+body.agent-docked .topnav { margin-right: calc(-1 * min(var(--w-right), 100vw)); }
 /* 停靠挤压后，案件双栏在中等视口提前塌单栏（自身断点 1180px + 面板 404px） */
 @media (max-width: 1584px) {
   body.agent-docked .case-layout { grid-template-columns: 1fr; }
@@ -3400,7 +3402,7 @@ body.agent-docked .quickbar { right: min(var(--w-right), 100vw); }
    skin.js 约定：选 auto 时 removeAttribute('data-skin')。
    ───────────────────────────────────────────────────────────────────────── */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-skin="pro"]):not([data-skin="paper"]):not([data-skin="jade"]) {
+  :root:not([data-skin="pro"]):not([data-skin="paper"]):not([data-skin="jade"]):not([data-skin="glass"]) {
     --bg-base: #050D0A;
     --atmo:
       radial-gradient(760px 620px at 16% 6%, rgba(34,178,122,.15), transparent 68%),
@@ -3487,8 +3489,8 @@ body.agent-docked .quickbar { right: min(var(--w-right), 100vw); }
     --chart-4: #E0A45C; --chart-5: #9AA8A0; --chart-6: #E4685C;
   }
   /* auto-dark 也吃 jade 的发丝描边 */
-  :root:not([data-skin="pro"]):not([data-skin="paper"]) .panel::before,
-  :root:not([data-skin="pro"]):not([data-skin="paper"]) .card::before {
+  :root:not([data-skin="pro"]):not([data-skin="paper"]):not([data-skin="glass"]) .panel::before,
+  :root:not([data-skin="pro"]):not([data-skin="paper"]):not([data-skin="glass"]) .card::before {
     content: ''; position: absolute; inset: 0; padding: 1px;
     border-radius: inherit; pointer-events: none;
     background: linear-gradient(150deg, rgba(255,255,255,.22), rgba(255,255,255,.04) 42%, rgba(79,214,164,.20));
@@ -4046,7 +4048,7 @@ body.agent-docked .quickbar { right: min(var(--w-right), 100vw); }
     --atmo: none; --grain: 0; --grain-img: none;
   }
   @media (prefers-color-scheme: dark) {
-    :root:not([data-skin="pro"]):not([data-skin="paper"]) {
+    :root:not([data-skin="pro"]):not([data-skin="paper"]):not([data-skin="glass"]) {
       --bf: none;
       --surface: rgba(16,30,24,.97);
       --surface-bar: rgba(11,22,17,.98);
