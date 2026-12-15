@@ -5,6 +5,7 @@ import { iconEl } from './icons.js';
 import { initSkinSwitcher } from './skin.js';
 import { mountNotifications } from './notify.js';
 import { mountGlobalAgentDrawer } from './agent-drawer.js';
+import { mountGlass } from './glass.js';
 
 // 顺序按 DESIGN-TOKENS §10 A-2：今日 / 案件 / 日历 / 费用 / 通讯录 / 修复 / 统计 / 用户中心
 const LINKS = [
@@ -24,6 +25,7 @@ const SKIN_KEYS = [
   ['pro',   '专业', '专业：亮色扁平，等宽数字'],
   ['paper', '纸感', '纸感：暖白纸底，衬线排印'],
   ['jade',  '翡翠', '翡翠：暗色毛玻璃，衬线大数字'],
+  ['glass', '玻璃', '玻璃：液态玻璃 + 主题主图（主题在用户中心换）'],
 ];
 
 // 顶栏导航 = 纯文字（图标只留给移动端下拉：纵向菜单里图标才是有效的扫读辅助）
@@ -82,6 +84,7 @@ export async function mountNav() {
   mountNotifications(nav);
   initHamburger(hamburger, dropdown);
   initSkinSwitcher(nav);   // 皮肤切换器不依赖网络：先把 UI 立起来，再去拉数据
+  mountGlass();            // 玻璃主图+团子：仅今日页且皮肤=glass 才挂；监听换肤；须早于 counts 的 agent-capability
   mountQuickbar();
 
   // counts 只是徽标——用 .then 不用 await，别让顶栏和整页渲染陪着网络一起等

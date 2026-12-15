@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+// anqi —— 给外部 Agent 操控案齐的命令行（JSON 输出、写操作默认预演）。零依赖，Node ≥ 22（内置 fetch）。
+// 与同目录 cli/case 分工：case 给人在终端看（文字输出、写操作直接生效）；anqi 给 Agent 调（见 docs/CLI.md）。
+//
+// 走普通 /api 接口，用静态令牌鉴权（cookie anjian_token = 服务端 ANJIAN_STATIC_TOKEN），
+// 审计 actor 记为 X-Anjian-Actor（缺省 cli）。不走 /internal（公网反代必须 404 它）。
+// 约定（为 Agent 设计）：
+//   · stdout 永远是一行 JSON：成功 {"ok":true,...}，失败 {"ok":false,"error":{...}}。
+//   · 退出码：0 成功 / 1 用法错 / 2 配置或鉴权错 / 3 服务端拒绝(4xx/5xx) / 4 连不上。
+//   · 写操作默认只「预演」：输出将要发出的请求，不落库；加 --yes 才真正写入。
+//   · 期限只由案齐规则引擎计算：CLI 录入「事件」，期限由服务端派生，CLI 不自己算日期。
+// 配置优先级：命令行 --url/--token-file/--actor > 环境变量 ANQI_URL/ANQI_TOKEN/ANQI_ACTOR
+//            > 配置文件 ~/.config/anqi/cli.json（权限须为 600）。完整说明见 docs/CLI.md。
+import { readFileSync, writeFileSync, mkdirSync, statSync, chmodSync } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+
+const CONFIG_PATH = process.env.ANQI_CONFIG || path.join(homedir(), '.config', 'anqi', 'cli.json');
+const VERSION = '0.1.0';
+
+class CliError extends Error {
+  constructor(code, message, extra = {}) { super(message); this.exitCode = code; this.extra = extra; }
+}
+const usageErr = (m, extra) => new CliError(1, m, extra);
+
+function out(obj) { process.stdout.write(JSON.stringify(obj) + '\n'); }
+
+// ── 参数解析：位置参数 + --key value / --key=value / --flag ──
+function parseArgs(argv) {
+  const pos = []; const opt = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq > 0) { opt[a.slice(2, eq)] = a.slice(eq + 1); continue; }
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) { opt[key] = next; i++; } else opt[key] = true;
+    } else pos.push(a);
+  }
+  return { pos, opt };
+}
+
+// ── 日期：YYYY-MM-DD / today / tomorrow / +N / -N（按北京时间） ──
+function todayCN() {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+function addDays(ymd, n) {
+  const d = new Date(`${ymd}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10);
+}
+function date(v, name) {
+  if (v === undefined || v === true) return undefined;
+  const s = String(v).trim();
+  if (s === 'today' || s === '今天') return todayCN();
+  if (s === 'tomorrow' || s === '明天') return addDays(todayCN(), 1);
+  if (/^[+-]\d{1,4}$/.test(s)) return addDays(todayCN(), Number(s));
+  // 换算回来再比对，挡住 2026-02-30 这类「格式对、日子不存在」的日期（Date 会把它顺延成 3 月 2 日）
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`)) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s) return s;
+  throw usageErr(`${name} 不是合法日期：${s}（用 YYYY-MM-DD、today、tomorrow 或 +N）`);
+}
+function time(v, name) {
+  if (v === undefined || v === true) return undefined;
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(v))) throw usageErr(`${name} 须为 HH:MM`);
+  return String(v);
+}
+function int(v, name) {
+  if (v === undefined || v === true) return undefined;
+  if (!/^\d+$/.test(String(v))) throw usageErr(`${name} 须为非负整数`);
+  return Number(v);
+}
+function need(v, name) {
+  if (v === undefined || v === true || String(v).trim() === '') throw usageErr(`缺少 ${name}`);
+  return v;
+}
+const str = (v) => (v === undefined || v === true ? undefined : String(v));
+const clean = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+
+// ── 配置 ──
+function readConfigFile() {
+  let st;
+  try { st = statSync(CONFIG_PATH); } catch { return {}; }
+  if (process.platform !== 'win32' && (st.mode & 0o077)) {
+    throw new CliError(2, `配置文件 ${CONFIG_PATH} 权限过宽（含令牌），请先 chmod 600`);
+  }
+  try { return JSON.parse(readFileSync(CONFIG_PATH, 'utf8')); } catch { throw new CliError(2, `配置文件 ${CONFIG_PATH} 不是合法 JSON`); }
+}
+function resolveConfig(opt) {
+  const file = readConfigFile();
+  let token = process.env.ANQI_TOKEN || file.token;
+  if (opt['token-file']) token = readFileSync(String(opt['token-file']), 'utf8').trim();
+  const url = String(opt.url || process.env.ANQI_URL || file.url || 'http://127.0.0.1:3000').replace(/\/+$/, '');
+  const actor = String(opt.actor || process.env.ANQI_ACTOR || file.actor || 'cli');
+  return { url, token, actor };
+}
+
+// ── HTTP ──
+async function call(cfg, method, p, body) {
+  if (!cfg.token) throw new CliError(2, '未配置令牌：设 ANQI_TOKEN，或 `anqi config set --url <地址> --token-stdin`');
+  let res;
+  try {
+    res = await fetch(cfg.url + '/api' + p, {
+      method,
+      headers: clean({
+        Cookie: `anjian_token=${cfg.token}`,
+        'X-Anjian-Actor': cfg.actor,
+        'Content-Type': body !== undefined ? 'application/json' : undefined,
+        Accept: 'application/json',
+      }),
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (e) {
+    throw new CliError(4, `连不上案齐：${cfg.url}（${e.cause?.code || e.name}）`);
+  }
+  const text = await res.text();
+  let data; try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (res.status === 401) throw new CliError(2, '令牌无效或服务端未配置 ANJIAN_STATIC_TOKEN', { status: 401 });
+  if (!res.ok) {
+    throw new CliError(3, (data && data.error) || `HTTP ${res.status}`, clean({ status: res.status, code: data?.code, detail: data && typeof data === 'object' ? data : undefined }));
+  }
+  return data;
+}
+
+/** 写操作：没有 --yes 时只预演 */
+async function write(ctx, method, p, body, note) {
+  if (!ctx.opt.yes) {
+    out(clean({ ok: true, dry_run: true, would: clean({ method, path: '/api' + p, body }), note, hint: '这是预演，未写入。确认无误后加 --yes 执行。' }));
+    return undefined;
+  }
+  return call(ctx.cfg, method, p, body);
+}
+
+/** 案件：数字 id 直接用；否则按名称/案号模糊匹配，必须唯一 */
+async function resolveCase(ctx, ref, name = '--case') {
+  if (ref === undefined || ref === true) return undefined;
+  const s = String(ref).trim();
+  if (/^\d+$/.test(s)) return Number(s);
+  const rows = await call(ctx.cfg, 'GET', `/cases?q=${encodeURIComponent(s)}`);
+  if (rows.length === 1) return rows[0].id;
+  if (!rows.length) throw new CliError(3, `${name} 找不到匹配「${s}」的案件`, { status: 404 });
+  throw new CliError(3, `${name} 「${s}」匹配到 ${rows.length} 个案件，请用编号`, { status: 409, candidates: rows.slice(0, 20).map((r) => ({ id: r.id, name: r.name, case_no: r.case_no, status: r.status })) });
+}
+
+// ── 命令表（schema 命令直接把它吐给 Agent） ──
+const COMMANDS = {
+  status: { desc: '连通性与计数（版本、在办案件数、收件箱待处理数）', read: true,
+    run: async (c) => call(c.cfg, 'GET', '/counts') },
+  meta: { desc: '词表：事件类型 event_types（录事件用的 --type 取值）、程序、期限等级等', read: true,
+    run: async (c) => call(c.cfg, 'GET', '/meta') },
+  today: { desc: '今日摘要（期限、开庭、待办、待收款等，与网页今日页同源）', read: true,
+    run: async (c) => call(c.cfg, 'GET', '/digest') },
+  cases: { desc: '案件列表', args: '[--status active|shelved|closed] [--q 关键词]', read: true,
+    run: async (c) => call(c.cfg, 'GET', '/cases?' + new URLSearchParams(clean({ status: str(c.opt.status), q: str(c.opt.q) }))) },
+  case: { desc: '单案详情（案情、事件、期限、待办、日志、联系人）', args: '<编号|名称片段>', read: true,
+    run: async (c) => call(c.cfg, 'GET', `/cases/${await resolveCase(c, need(c.pos[0], '案件编号或名称'), '案件')}`) },
+  calendar: { desc: '某月日历：期限、开庭、待办', args: '[--month YYYY-MM]', read: true,
+    run: async (c) => {
+      const m = str(c.opt.month); if (m && !/^\d{4}-\d{2}$/.test(m)) throw usageErr('--month 须为 YYYY-MM');
+      return call(c.cfg, 'GET', '/calendar' + (m ? `?month=${m}` : ''));
+    } },
+  deadlines: { desc: '期限：给 --case 列该案全部期限；否则列本月起若干月（--months，默认 2）的全所期限', args: '[--case 案件] [--months N]', read: true,
+    run: async (c) => {
+      const id = await resolveCase(c, c.opt.case);
+      if (id) return (await call(c.cfg, 'GET', `/cases/${id}`)).deadlines;
+      const n = Math.min(12, int(c.opt.months, '--months') || 2); const t = todayCN(); const res = [];
+      for (let i = 0; i < n; i++) {
+        const d = new Date(`${t.slice(0, 7)}-15T12:00:00Z`); d.setUTCMonth(d.getUTCMonth() + i);
+        res.push(...(await call(c.cfg, 'GET', `/calendar?month=${d.toISOString().slice(0, 7)}`)).deadlines);
+      }
+      return res;
+    } },
+  tasks: { desc: '待办列表', args: '[--case 案件] [--status open|done|dropped|all]', read: true,
+    run: async (c) => call(c.cfg, 'GET', '/tasks?' + new URLSearchParams(clean({ status: str(c.opt.status), case_id: await resolveCase(c, c.opt.case) }))) },
+  inbox: { desc: '收件箱（待裁决的建议）', args: '[--status pending|declined|snoozed]', read: true,
+    run: async (c) => call(c.cfg, 'GET', '/inbox' + (c.opt.status ? `?status=${encodeURIComponent(c.opt.status)}` : '')) },
+  fees: { desc: '某案的律师费款项（含 id、version，记收款要用）', args: '--case 案件', read: true,
+    run: async (c) => call(c.cfg, 'GET', `/cases/${await resolveCase(c, need(c.opt.case, '--case'))}/fees`) },
+  contacts: { desc: '某案的通讯录', args: '--case 案件', read: true,
+    run: async (c) => call(c.cfg, 'GET', `/cases/${await resolveCase(c, need(c.opt.case, '--case'))}/contacts`) },
+
+  'task add': { desc: '新建待办', args: '<标题> [--case 案件] [--plan 日期] [--due 日期] [--time HH:MM] [--priority high|normal|low] [--note 备注]',
+    run: async (c) => write(c, 'POST', '/tasks', clean({
+      title: need(c.pos[0], '待办标题'), case_id: await resolveCase(c, c.opt.case), plan_date: date(c.opt.plan, '--plan'),
+      due_on: date(c.opt.due, '--due'), due_time: time(c.opt.time, '--time'), priority: str(c.opt.priority), note: str(c.opt.note),
+    })) },
+  'task done': { desc: '完成待办（服务端会自动记一条工作日志）', args: '<待办id>',
+    run: async (c) => write(c, 'PATCH', `/tasks/${int(need(c.pos[0], '待办id'), '待办id')}`, { status: 'done' }) },
+  'task reopen': { desc: '撤销完成/放弃，重新打开', args: '<待办id>',
+    run: async (c) => write(c, 'PATCH', `/tasks/${int(need(c.pos[0], '待办id'), '待办id')}`, { status: 'open' }) },
+  'task drop': { desc: '放弃待办（可 reopen 撤回）', args: '<待办id>',
+    run: async (c) => write(c, 'PATCH', `/tasks/${int(need(c.pos[0], '待办id'), '待办id')}`, { status: 'dropped' }) },
+  'task move': { desc: '改待办日期', args: '<待办id> [--plan 日期] [--due 日期] [--time HH:MM]',
+    run: async (c) => {
+      const body = clean({ plan_date: date(c.opt.plan, '--plan'), due_on: date(c.opt.due, '--due'), due_time: time(c.opt.time, '--time') });
+      if (!Object.keys(body).length) throw usageErr('至少给 --plan、--due、--time 之一');
+      return write(c, 'PATCH', `/tasks/${int(need(c.pos[0], '待办id'), '待办id')}`, body);
+    } },
+  'log add': { desc: '记工作日志', args: '<内容> [--case 案件] [--date 日期，默认今天] [--minutes 分钟]',
+    run: async (c) => write(c, 'POST', '/worklog', clean({
+      content: need(c.pos[0], '日志内容'), case_id: await resolveCase(c, c.opt.case), worked_on: date(c.opt.date, '--date'), minutes: int(c.opt.minutes, '--minutes'),
+    })) },
+  'event add': { desc: '录入案件事件（如收到判决、送达）；期限由案齐规则引擎据此派生，返回 derived.deadlines', args: '--case 案件 --type 事件类型(见 anqi meta 的 event_types) --date 日期 [--service 送达方式] [--time HH:MM] [--location 地点] [--instrument 文书] [--note 备注]',
+    run: async (c) => write(c, 'POST', `/cases/${await resolveCase(c, need(c.opt.case, '--case'))}/events`, clean({
+      type: str(need(c.opt.type, '--type')), occurred_on: date(need(c.opt.date, '--date'), '--date'), occurred_time: time(c.opt.time, '--time'),
+      location: str(c.opt.location), service_method: str(c.opt.service), instrument: str(c.opt.instrument), note: str(c.opt.note),
+    }), '期限将由案齐规则引擎在写入时计算，预演阶段无法给出具体届满日') },
+  'hearing add': { desc: '记开庭（= 类型为 hearing 的事件）', args: '--case 案件 --date 日期 [--time HH:MM] [--location 地点] [--note 备注]',
+    run: async (c) => write(c, 'POST', `/cases/${await resolveCase(c, need(c.opt.case, '--case'))}/events`, clean({
+      type: 'hearing', occurred_on: date(need(c.opt.date, '--date'), '--date'), occurred_time: time(c.opt.time, '--time'), location: str(c.opt.location), note: str(c.opt.note),
+    })) },
+  'deadline done': { desc: '把期限标为已完成', args: '<期限id>',
+    run: async (c) => write(c, 'PATCH', `/deadlines/${int(need(c.pos[0], '期限id'), '期限id')}`, { status: 'done' }) },
+  'deadline reopen': { desc: '期限恢复为未完成', args: '<期限id>',
+    run: async (c) => write(c, 'PATCH', `/deadlines/${int(need(c.pos[0], '期限id'), '期限id')}`, { status: 'pending' }) },
+  'case add': { desc: '新建案件', args: '--name 案件名 [--procedure 一审] [--case-no 案号] [--cause 案由] [--court 法院] [--client 委托人] [--client-role 地位] [--opponent 对方] [--accepted 收案日期] [--note 备注]',
+    run: async (c) => write(c, 'POST', '/cases', clean({
+      name: str(need(c.opt.name, '--name')), procedure: str(c.opt.procedure), case_no: str(c.opt['case-no']), cause: str(c.opt.cause), court: str(c.opt.court),
+      client: str(c.opt.client), client_role: str(c.opt['client-role']), opponent: str(c.opt.opponent), accepted_at: date(c.opt.accepted, '--accepted'), note: str(c.opt.note),
+    })) },
+  'case set': { desc: '修改案件字段（服务端白名单：name case_no cause court client client_role opponent procedure stage status accepted_at closed_on note 等）', args: '<案件> 字段=值 [字段=值 …] [--confirm-rederive]',
+    run: async (c) => {
+      const id = await resolveCase(c, need(c.pos[0], '案件'), '案件');
+      const pairs = c.pos.slice(1);
+      if (!pairs.length) throw usageErr('至少给一个 字段=值');
+      const body = {};
+      for (const p of pairs) {
+        const i = p.indexOf('='); if (i <= 0) throw usageErr(`「${p}」不是 字段=值`);
+        body[p.slice(0, i)] = p.slice(i + 1);
+      }
+      if (c.opt['confirm-rederive']) body.confirm_rederive = true;
+      return write(c, 'PATCH', `/cases/${id}`, body);
+    } },
+  'case close': { desc: '结案', args: '<案件> [--date 结案日，默认今天]',
+    run: async (c) => write(c, 'PATCH', `/cases/${await resolveCase(c, need(c.pos[0], '案件'), '案件')}`, { status: 'closed', closed_on: date(c.opt.date, '--date') || todayCN() }) },
+  'inbox accept': { desc: '接受收件箱里的一条建议（落正式记录）', args: '<收件id>',
+    run: async (c) => write(c, 'POST', `/inbox/${int(need(c.pos[0], '收件id'), '收件id')}/accept`, {}) },
+  'inbox decline': { desc: '拒绝收件箱里的一条建议', args: '<收件id> [--reason 原因]',
+    run: async (c) => write(c, 'POST', `/inbox/${int(need(c.pos[0], '收件id'), '收件id')}/decline`, clean({ reason: str(c.opt.reason) })) },
+  'fee paid': { desc: '记收款（款项标为已收）。有分成/结算要求的款项服务端会拒绝（settlement_preview_required），需到网页走结算', args: '<款项id> --case 案件 [--date 收款日，默认今天]',
+    run: async (c) => {
+      const id = int(need(c.pos[0], '款项id'), '款项id');
+      const caseId = await resolveCase(c, need(c.opt.case, '--case'));
+      const item = (await call(c.cfg, 'GET', `/cases/${caseId}/fees`)).items.find((x) => x.id === id);
+      if (!item) throw new CliError(3, `该案没有 id=${id} 的款项`, { status: 404 });
+      if (item.status === 'paid') throw new CliError(3, `款项「${item.label}」已是已收状态（收款日 ${item.paid_on || '未记'}）`, { status: 409, code: 'already_paid' });
+      return write(c, 'PATCH', `/fees/${id}`, { status: 'paid', paid_on: date(c.opt.date, '--date') || todayCN(), version: item.version }, `款项「${item.label}」金额 ${item.amount ?? '待定'}，当前状态 ${item.status}`);
+    } },
+  'contact add': { desc: '给案件加联系人', args: '--case 案件 --name 姓名 --role 当事人|对方当事人|承办法官|法官助理|书记员|对方律师|合作律师|其他 [--phone] [--org] [--note]',
+    run: async (c) => write(c, 'POST', `/cases/${await resolveCase(c, need(c.opt.case, '--case'))}/contacts`, clean({
+      name: str(need(c.opt.name, '--name')), role: str(need(c.opt.role, '--role')), phone: str(c.opt.phone), org: str(c.opt.org), note: str(c.opt.note),
+    })) },
+};
+
+function schema() {
+  return {
+    ok: true, version: VERSION,
+    conventions: {
+      output: 'stdout 一行 JSON；成功 {ok:true,data}，预演 {ok:true,dry_run:true,would}，失败 {ok:false,error:{message,status?,code?}}',
+      exit_codes: { 0: '成功', 1: '用法错', 2: '配置或鉴权错', 3: '服务端拒绝', 4: '连不上' },
+      writes: '写操作默认预演；加 --yes 才写入',
+      dates: 'YYYY-MM-DD / today / tomorrow / +N / -N（北京时间）',
+      case_ref: '案件可用编号或名称片段（须唯一匹配）',
+      global_options: '--url 地址  --token-file 令牌文件  --actor 审计署名（如 cli:ds-bot）  --yes',
+    },
+    commands: Object.entries(COMMANDS).map(([name, c]) => clean({ name, kind: c.read ? 'read' : 'write', args: c.args, desc: c.desc })),
+  };
+}
+
+function helpText() {
+  const lines = ['anqi —— 案齐命令行（给外部 Agent 用；输出 JSON）', '', '读：'];
+  for (const [n, c] of Object.entries(COMMANDS)) if (c.read) lines.push(`  anqi ${n} ${c.args || ''}`.trimEnd() + `\n      ${c.desc}`);
+  lines.push('', '写（默认预演，加 --yes 才写入）：');
+  for (const [n, c] of Object.entries(COMMANDS)) if (!c.read) lines.push(`  anqi ${n} ${c.args || ''}`.trimEnd() + `\n      ${c.desc}`);
+  lines.push('', '其他：', '  anqi schema                 机器可读的命令清单（JSON）', '  anqi config set --url <地址> --token-stdin [--actor 署名]   写配置文件（600 权限）', '  anqi config show            查看当前配置（令牌打码）', '',
+    '全局参数：--url  --token-file  --actor  --yes', '环境变量：ANQI_URL  ANQI_TOKEN  ANQI_ACTOR  ANQI_CONFIG', '详见 docs/CLI.md');
+  return lines.join('\n');
+}
+
+async function configCmd(sub, opt) {
+  if (sub === 'show') {
+    const cfg = resolveConfig(opt);
+    return { ok: true, data: { config_file: CONFIG_PATH, url: cfg.url, actor: cfg.actor, token: cfg.token ? `已配置（…${cfg.token.slice(-4)}）` : '未配置' } };
+  }
+  if (sub === 'set') {
+    let file = {}; try { file = JSON.parse(readFileSync(CONFIG_PATH, 'utf8')); } catch { /* 新建 */ }
+    if (opt.url) file.url = String(opt.url).replace(/\/+$/, '');
+    if (opt.actor) file.actor = String(opt.actor);
+    if (opt['token-stdin']) {
+      const t = readFileSync(0, 'utf8').trim();
+      if (!t) throw usageErr('--token-stdin 没读到令牌');
+      file.token = t;
+    }
+    mkdirSync(path.dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
+    writeFileSync(CONFIG_PATH, JSON.stringify(file, null, 2) + '\n', { mode: 0o600 });
+    chmodSync(CONFIG_PATH, 0o600);
+    return { ok: true, data: { config_file: CONFIG_PATH, url: file.url, actor: file.actor, token: file.token ? '已写入' : '未配置' } };
+  }
+  throw usageErr('用法：anqi config set|show');
+}
+
+async function main() {
+  const { pos, opt } = parseArgs(process.argv.slice(2));
+  if (!pos.length || opt.help || pos[0] === 'help') { process.stdout.write(helpText() + '\n'); return 0; }
+  if (pos[0] === 'schema') { out(schema()); return 0; }
+  if (pos[0] === 'version' || opt.version) { out({ ok: true, version: VERSION }); return 0; }
+  if (pos[0] === 'config') { out(await configCmd(pos[1], opt)); return 0; }
+  const two = `${pos[0]} ${pos[1] ?? ''}`;
+  const name = COMMANDS[two] ? two : pos[0];
+  const cmd = COMMANDS[name];
+  if (!cmd) throw usageErr(`未知命令：${pos.join(' ')}。运行 anqi help 或 anqi schema 查看`);
+  const ctx = { cfg: resolveConfig(opt), opt, pos: pos.slice(name.split(' ').length) };
+  const data = await cmd.run(ctx);
+  if (data !== undefined) out({ ok: true, data });
+  return 0;
+}
+
+main().then((code) => { process.exitCode = code; }, (e) => {
+  if (e instanceof CliError) { out({ ok: false, error: clean({ message: e.message, ...e.extra }) }); process.exitCode = e.exitCode; return; }
+  out({ ok: false, error: { message: `内部错误：${e.message}` } }); process.exitCode = 1;
+});

@@ -8,6 +8,9 @@
   "engines": {
     "node": ">=22"
   },
+  "bin": {
+    "anqi": "cli/anqi"
+  },
   "scripts": {
     "start": "node server.js",
     "dev": "node --env-file=.env server.js",
@@ -19,7 +22,8 @@
     "electron:rebuild": "electron-rebuild -f -w better-sqlite3",
     "icon:build": "bash tools/build-icon.sh",
     "electron:dev": "npm run electron:rebuild && electron .",
-    "dist": "node build/build-ocr-helper.mjs && npm run electron:rebuild && node build/ensure-cross-arch-optional-deps.mjs && electron-builder --mac"
+    "dist": "node build/build-ocr-helper.mjs && npm run electron:rebuild && node build/ensure-cross-arch-optional-deps.mjs && electron-builder --mac",
+    "anqi": "node cli/anqi"
   },
   "build": {
     "appId": "asia.fdonglawyer.anjian",

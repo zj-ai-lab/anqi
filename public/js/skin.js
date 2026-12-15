@@ -1,8 +1,9 @@
-// 皮肤状态机：pro | paper | jade | auto —— 取代已删除的 theme.js 三态状态机。
+// 皮肤状态机：pro | paper | jade | glass | auto —— 取代已删除的 theme.js 三态状态机。
+// glass（玻璃）另带主题 <html data-scene="lh|gh|tr|rv|as|ck">，键 anjian-scene；未存偏好 / 脏值时默认 auto；glass 须用户主动选择。
 // 新代码一律 import 本模块。
 //
 // 与 css/style.css 层 B 的契约（改任一侧都要同步另一侧）：
-//   · 显式皮肤 → <html data-skin="pro|paper|jade">
+//   · 显式皮肤 → <html data-skin="pro|paper|jade|glass">（glass 的样式在 css/glass.css）
 //   · auto     → **移除** data-skin 属性。暗/亮的判定交给 CSS 的
 //                @media (prefers-color-scheme: dark) —— OS 暗回落 jade 全套令牌，
 //                OS 亮则 :root（= pro）令牌生效。JS 不代 CSS 做这个决定，
@@ -14,10 +15,16 @@
 const KEY = 'anjian-skin';
 const OLD_KEY = 'anjian-theme';
 
-export const SKINS = ['pro', 'paper', 'jade', 'auto'];
+export const SKINS = ['pro', 'paper', 'jade', 'glass', 'auto'];
+/** 没存过偏好 / 脏值时的默认皮肤（玻璃皮肤见 css/glass.css） */
+const DEFAULT_SKIN = 'auto';
+
+/** 玻璃皮肤的主题主图：灯塔 / 温室 / 列车 / 纸船与河 / 宇航员 / 钟表工坊 */
+const SCENE_KEY = 'anjian-scene';
+export const SCENES = ['lh', 'gh', 'tr', 'rv', 'as', 'ck'];
 
 /** 各皮肤的 --bg-base 实际值（对齐 style.css 层 B；改 CSS 底色记得同步这里） */
-const BG = { pro: '#F6F7F8', paper: '#F4EFE3', jade: '#050D0A' };
+const BG = { pro: '#F6F7F8', paper: '#F4EFE3', jade: '#050D0A', glass: '#e8f0fb' };
 
 /** 旧三态 → 新皮肤。亮=专业、暗=翡翠（jade 就是暗色皮肤），auto 原样保留。 */
 const LEGACY = { light: 'pro', dark: 'jade', auto: 'auto' };
@@ -46,7 +53,20 @@ export function getSkin() {
       lsDel(OLD_KEY);
     }
   }
-  return SKINS.includes(v) ? v : 'auto';
+  return SKINS.includes(v) ? v : DEFAULT_SKIN;
+}
+
+/** 玻璃皮肤当前主题（脏值回落灯塔） */
+export function getScene() {
+  const v = lsGet(SCENE_KEY);
+  return SCENES.includes(v) ? v : SCENES[0];
+}
+
+/** 换主题（只对玻璃皮肤有意义；同时把皮肤切到玻璃） */
+export function setScene(s) {
+  if (!SCENES.includes(s)) return;
+  lsSet(SCENE_KEY, s);
+  setSkin('glass');
 }
 
 /** 偏好落地成真正生效的皮肤（auto → 跟随 OS） */
@@ -62,6 +82,7 @@ function apply(pref) {
 
   if (pref === 'auto') root.removeAttribute('data-skin');
   else root.setAttribute('data-skin', pref);
+  root.setAttribute('data-scene', getScene());
 
   // 原生控件配色（快录条的 <input type=date> / <select> / 滚动条）——CSS 里没有 color-scheme，
   // 不设的话 jade 暗底上会弹出一个亮色系统日期选择器。auto 交回 UA 自己跟随 OS。
@@ -90,10 +111,12 @@ function syncSwitchers(pref, resolved) {
     if (base) btn.setAttribute('title', on && pref === 'auto' ? base + '（当前跟随系统）' : base);
   });
 
+  const scene = getScene();
   document.querySelectorAll('.theme-card').forEach((card) => {
     const raw = card.dataset.skinValue || card.dataset.themeValue;
     const val = LEGACY[raw] || raw;
-    const on = val === pref;
+    // 玻璃皮肤的卡按「皮肤 + 主题」高亮：同是 glass，只亮当前主题那一张
+    const on = val === pref && (!card.dataset.sceneValue || card.dataset.sceneValue === scene);
     card.classList.toggle('selected', on);
     card.setAttribute('aria-pressed', String(on));
   });
@@ -101,7 +124,7 @@ function syncSwitchers(pref, resolved) {
 
 /** 切皮肤（用户动作）：写盘 + 300ms 交叉淡入 + 落地 DOM。旧值（light/dark）也吃。 */
 export function setSkin(v) {
-  const pref = SKINS.includes(v) ? v : (LEGACY[v] || 'auto');
+  const pref = SKINS.includes(v) ? v : (LEGACY[v] || DEFAULT_SKIN);
   const root = document.documentElement;
 
   // CSS: html.skin-transitioning —— prefers-reduced-motion 下 CSS 自己会禁掉过渡，这里无需判断
@@ -136,5 +159,5 @@ DARK_MQ.addEventListener('change', () => {
 
 // 跨标签页同步：在另一个标签里换了皮肤，本标签跟着变
 window.addEventListener('storage', (e) => {
-  if (e.key === KEY || e.key === OLD_KEY) apply(getSkin());
+  if (e.key === KEY || e.key === OLD_KEY || e.key === SCENE_KEY) apply(getSkin());
 });

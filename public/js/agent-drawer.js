@@ -157,7 +157,7 @@ async function createAgentDrawer() {
     }, entryScope === 'global' ? 'AI' : 'AI 助理');
     slot.replaceChildren(entryBtn);
     entryBtn.addEventListener('click', () => {
-      if (!drawer.hidden) { closeDrawer(); return; }
+      if (isOpen()) { closeDrawer(); return; }   // 正在滑出时再点 = 重新打开
       // 案件页的入口按钮只是多一个入口、把默认项目设为本案——不写 sessionStorage 记忆
       if (entryScope === 'case') switchProject('case', entryCaseId);
       openDrawer();
@@ -1009,7 +1009,19 @@ async function createAgentDrawer() {
     backdrop.hidden = docked;
   }
 
+  // 退场动画：皮肤在 .agent-drawer 上声明 --drawer-exit-ms（玻璃皮肤 = 340）时，先加 .is-leaving
+  // 播完滑出再真正 hidden；未声明的皮肤为 0，行为与原来一样瞬间关闭。退场一开始就撤掉停靠让位，
+  // 让左侧工作台与面板滑出同步展开。
+  let leaveTimer = 0;
+  const exitMs = () => (matchMedia('(prefers-reduced-motion: reduce)').matches ? 0
+    : parseFloat(getComputedStyle(drawer).getPropertyValue('--drawer-exit-ms')) || 0);
+  function stopLeaving() {
+    clearTimeout(leaveTimer); leaveTimer = 0;
+    drawer.classList.remove('is-leaving'); backdrop.classList.remove('is-leaving');
+  }
+
   function openDrawer() {
+    stopLeaving();
     drawer.hidden = false; drawer.setAttribute('aria-hidden', 'false');
     applyLayout();
     try { localStorage.setItem(DOCK_KEY, '1'); } catch { /* 隐私模式等存不了就不记 */ }
@@ -1017,12 +1029,27 @@ async function createAgentDrawer() {
     connectSSE();
     scrollLogDown();
   }
-  function closeDrawer() {
-    hideCommandMenu();
+  function finishClose() {
+    stopLeaving();
     drawer.hidden = true; drawer.setAttribute('aria-hidden', 'true');
     applyLayout();
-    try { localStorage.removeItem(DOCK_KEY); } catch { /* 同上 */ }
   }
+  function closeDrawer() {
+    hideCommandMenu();
+    try { localStorage.removeItem(DOCK_KEY); } catch { /* 同上 */ }
+    if (drawer.hidden || leaveTimer) return;
+    const ms = exitMs();
+    if (!ms) { finishClose(); return; }
+    drawer.classList.add('is-leaving'); backdrop.classList.add('is-leaving');
+    drawer.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('agent-docked');
+    // 以滑出动画真正播完为准（主线程忙于重排时动画会晚开播，按固定时长收会把它拦腰截断）；计时器只兜底
+    leaveTimer = setTimeout(finishClose, ms + 400);
+  }
+  drawer.addEventListener('animationend', (e) => {
+    if (e.target === drawer && leaveTimer && drawer.classList.contains('is-leaving')) finishClose();
+  });
+  const isOpen = () => !drawer.hidden && !leaveTimer;
   // 入口按钮（mountEntry）是开关：面板停靠后左侧仍可操作，得有一个不进面板也能关它的地方
   closeBtn.addEventListener('click', closeDrawer);
   backdrop.addEventListener('click', closeDrawer);
@@ -1139,7 +1166,7 @@ async function createAgentDrawer() {
   });
   const submitExternalPrompt = (value) => {
     if (!value) return;
-    if (drawer.hidden) openDrawer();
+    if (!isOpen()) openDrawer();
     textarea.value = value;
     promptForm.requestSubmit();
   };
@@ -1148,7 +1175,25 @@ async function createAgentDrawer() {
     submitExternalPrompt(value);
   });
   // 快录条「→ 目标」小字点击：只开抽屉，让用户在标题栏换项目
-  document.addEventListener('anjian:agent-open', () => { if (drawer.hidden) openDrawer(); });
+  document.addEventListener('anjian:agent-open', () => { if (!isOpen()) openDrawer(); });
+  // 开关式入口（玻璃皮肤的团子：点一下呼出、再点一下收起）
+  document.addEventListener('anjian:agent-toggle', () => { if (isOpen()) closeDrawer(); else openDrawer(); });
+
+  // 标签页在后台待满 20 秒、且助理空闲时，断开事件长连接（每个网址只有 6 条连接，后台页不该占着），
+  // 切回来面板仍开着就重连——重连后服务端会先补发一次 status 首帧。助理正在回答时不断，免得漏掉流式输出。
+  let idleHideTimer = 0;
+  document.addEventListener('visibilitychange', () => {
+    clearTimeout(idleHideTimer);
+    if (document.hidden) {
+      idleHideTimer = setTimeout(() => {
+        if (!document.hidden || !state.es) return;
+        if (['starting', 'running'].includes(state.status) || state.submitting) return;
+        state.es.close(); state.es = null; state.connected = false;
+      }, 20000);
+    } else if (isOpen() && !state.connected) {
+      connectSSE();
+    }
+  });
 
   return { mountEntry, switchProject, open: openDrawer, close: closeDrawer };
 }

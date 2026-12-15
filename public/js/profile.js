@@ -7,7 +7,7 @@
 //     mountNav() → initSkinSwitcher() → apply() 已扫过本页卡片，setSkin() 每次切换也重扫。
 //     本文件只把「点击 / 键盘」翻译成 setSkin()，外加一次兜底同步（顶栏挂载失败时也不留错态）。
 import { mountNav } from './nav.js';
-import { setSkin, getSkin, getResolvedSkin } from './skin.js';
+import { setSkin, setScene, getSkin, getScene, getResolvedSkin } from './skin.js';
 import { api, toast } from './api.js';
 import { buildModelOptions } from './agent-model-options.js';
 import { mountFolderGroupSettings } from './folder-groups-settings.js';
@@ -34,7 +34,8 @@ bindStrip('profile-about-toggle', 'profile-about-more');
 const $ = (id) => document.getElementById(id);
 
 /* ── 皮肤选择卡 ── */
-const SKIN_LABEL = { pro: '专业 · 亮', paper: '纸感 · 亮', jade: '翡翠 · 暗' };
+const SKIN_LABEL = { pro: '专业 · 亮', paper: '纸感 · 亮', jade: '翡翠 · 暗', glass: '玻璃' };
+const SCENE_LABEL = { lh: '灯塔', gh: '温室', tr: '列车', rv: '纸船与河', as: '宇航员', ck: '钟表工坊' };
 const cards = document.querySelectorAll('.theme-card');
 const nowEl = $('skin-now');
 
@@ -42,12 +43,15 @@ const nowEl = $('skin-now');
 function paintNow() {
   if (!nowEl) return;
   const pref = getSkin();
-  const eff = SKIN_LABEL[getResolvedSkin()];
+  const resolved = getResolvedSkin();
+  const eff = resolved === 'glass' ? `玻璃 · ${SCENE_LABEL[getScene()]}` : SKIN_LABEL[resolved];
   nowEl.textContent = pref === 'auto' ? `跟随系统 → ${eff}` : eff;
 }
 
 function choose(c) {
-  setSkin(c.dataset.skinValue);   // 写盘 + 落 DOM + 同步全站切换器（含本页卡片）
+  // 玻璃主题卡带 data-scene-value：存主题并切到玻璃皮肤；其他卡照旧只切皮肤
+  if (c.dataset.sceneValue) setScene(c.dataset.sceneValue);
+  else setSkin(c.dataset.skinValue);   // 写盘 + 落 DOM + 同步全站切换器（含本页卡片）
 }
 
 cards.forEach((c) => {
@@ -59,8 +63,9 @@ cards.forEach((c) => {
 
 // 初始选中态兜底（正常路径下 skin.js 已经设过一遍，这里是幂等重放）
 const cur = getSkin();
+const curScene = getScene();
 cards.forEach((c) => {
-  const on = c.dataset.skinValue === cur;
+  const on = c.dataset.skinValue === cur && (!c.dataset.sceneValue || c.dataset.sceneValue === curScene);
   c.classList.toggle('selected', on);
   c.setAttribute('aria-pressed', String(on));
 });
@@ -71,7 +76,7 @@ paintNow();
 //     （auto 表达为「移除属性」，removeAttribute 同样产生 mutation record。）
 //  ② auto 状态下 OS 翻转配色：属性一直是「不存在」，压根没有 mutation，
 //     真正换肤的是 CSS 媒体查询——只能靠 matchMedia 兜这一路。
-new MutationObserver(paintNow).observe(document.documentElement, { attributeFilter: ['data-skin'] });
+new MutationObserver(paintNow).observe(document.documentElement, { attributeFilter: ['data-skin', 'data-scene'] });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', paintNow);
 
 /* ── 个人设置：加载回填 → 保存落库 ──

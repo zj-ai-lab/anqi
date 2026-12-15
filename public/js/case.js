@@ -2364,29 +2364,33 @@ function watchFolder() {
     }, 12000);
   };
 
-  let es;
-  const onVisibility = () => { if (!document.hidden) loadFiles(); };
-  try { es = new EventSource(`/api/cases/${id}/files/events`); } catch {
-    startPoll();
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => { stopPoll(); document.removeEventListener('visibilitychange', onVisibility); };
-  }
-
-  es.addEventListener('ready', (e) => {
-    const d = JSON.parse(e.data || '{}');
-    liveOk = !!d.watching;
-    if (liveOk) stopPoll(); else startPoll();   // 服务端 watch 起不来 → 轮询兜底
-    setFileStatus(liveOk ? '实时同步中' : '已刷新', liveOk);
-  });
-  es.addEventListener('degraded', () => { liveOk = false; startPoll(); });
-  es.addEventListener('change', () => { loadFiles(); });
-  es.onerror = () => { liveOk = false; startPoll(); };  // EventSource 自己会重连，轮询只是保底
-
-  // 从 Finder 拖完文件切回浏览器——立刻对一次，不等推送
+  let es = null;
+  const openStream = () => {
+    if (es) return true;
+    try { es = new EventSource(`/api/cases/${id}/files/events`); } catch { return false; }
+    es.addEventListener('ready', (e) => {
+      const d = JSON.parse(e.data || '{}');
+      liveOk = !!d.watching;
+      if (liveOk) stopPoll(); else startPoll();   // 服务端 watch 起不来 → 轮询兜底
+      setFileStatus(liveOk ? '实时同步中' : '已刷新', liveOk);
+    });
+    es.addEventListener('degraded', () => { liveOk = false; startPoll(); });
+    es.addEventListener('change', () => { loadFiles(); });
+    es.onerror = () => { liveOk = false; startPoll(); };  // EventSource 自己会重连，轮询只是保底
+    return true;
+  };
+  // 标签页切到后台就断开长连接（每个网址只有 6 条连接，后台页不该占着），切回来先对一次再重连。
+  // 从 Finder 拖完文件切回浏览器——立刻对一次，不等推送。
+  const onVisibility = () => {
+    if (document.hidden) { es?.close(); es = null; return; }
+    loadFiles();
+    if (!openStream()) startPoll();
+  };
+  if (!openStream()) startPoll();
   document.addEventListener('visibilitychange', onVisibility);
   return () => {
     stopPoll();
-    es.close();
+    es?.close(); es = null;
     document.removeEventListener('visibilitychange', onVisibility);
   };
 }
