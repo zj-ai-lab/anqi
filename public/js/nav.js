@@ -84,7 +84,7 @@ export async function mountNav() {
   mountNotifications(nav);
   initHamburger(hamburger, dropdown);
   initSkinSwitcher(nav);   // 皮肤切换器不依赖网络：先把 UI 立起来，再去拉数据
-  mountGlass();            // 玻璃皮肤的主图 + 团子（只在今日页；须早于下方 counts 回来时发的 agent-capability 事件）
+  mountGlass();            // 玻璃主图+团子：仅今日页且皮肤=glass 才挂；监听换肤；须早于 counts 的 agent-capability
   mountQuickbar();
 
   // counts 只是徽标——用 .then 不用 await，别让顶栏和整页渲染陪着网络一起等

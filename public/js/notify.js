@@ -87,5 +87,5 @@ function openReminderStream(onReminder) {
   // 回调返回一个永不 resolve 的 Promise = 本页存活期间一直持锁；页面关闭/刷新时浏览器自动释放
   navigator.locks.request('anjian-notify-stream', () => new Promise(() => {
     listen(new EventSource('/api/notifications/stream'), channel);
-  })).catch(() => { /* 锁不可用（极少数隐私模式）：不开长连接，铃铛仍在打开下拉与切回页面时刷新 */ });
+  })).catch(() => { /* 锁不可用（极少数隐私模式）：回落本页自己开一条 */ listen(new EventSource('/api/notifications/stream')); });
 }

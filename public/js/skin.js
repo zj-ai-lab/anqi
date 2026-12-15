@@ -1,5 +1,5 @@
 // 皮肤状态机：pro | paper | jade | glass | auto —— 取代已删除的 theme.js 三态状态机。
-// glass（玻璃）另带主题 <html data-scene="lh|gh|tr|rv|as|ck">，键 anjian-scene；未存偏好时默认 glass。
+// glass（玻璃）另带主题 <html data-scene="lh|gh|tr|rv|as|ck">，键 anjian-scene；未存偏好 / 脏值时默认 auto；glass 须用户主动选择。
 // 新代码一律 import 本模块。
 //
 // 与 css/style.css 层 B 的契约（改任一侧都要同步另一侧）：
@@ -17,7 +17,7 @@ const OLD_KEY = 'anjian-theme';
 
 export const SKINS = ['pro', 'paper', 'jade', 'glass', 'auto'];
 /** 没存过偏好 / 脏值时的默认皮肤（玻璃皮肤见 css/glass.css） */
-const DEFAULT_SKIN = 'glass';
+const DEFAULT_SKIN = 'auto';
 
 /** 玻璃皮肤的主题主图：灯塔 / 温室 / 列车 / 纸船与河 / 宇航员 / 钟表工坊 */
 const SCENE_KEY = 'anjian-scene';

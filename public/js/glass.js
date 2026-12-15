@@ -1,12 +1,13 @@
 // 玻璃皮肤的主图与团子（皮肤契约见 css/glass.css 文件头）。
 // 视觉与动作移植自团队另一套界面原型的 hero.html / hero.js：
-//   · 主图只在今日页注入，放在 .pagehead 之后；非玻璃皮肤时 CSS 把它整块藏掉（团子也随之停下）。
+//   · 主图只在今日页、且偏好皮肤为 glass 时注入；切走 glass 立即卸掉（不停靠 display:none 白下载/白跑 rAF）。
 //   · 团子按权重随机做动作，移动是一步一蹦；减弱动效时不自主走动。
 // 和团子玩（主图右下角工具条）：
 //   叫助手（默认）点团子 → 呼出 AI 助理抽屉，再点一下收起（anjian:agent-toggle）；点画面别处 → 它小跑过去
 //   摸摸 / 浇水（头顶发芽→长叶→开花，停手 5 秒后渐隐消失）/ 喂零食 / 挠痒痒 / 锤一锤（连锤会生气跑开）
 //   Esc 退回「叫助手」。
 import { toast } from './api.js';
+import { getSkin } from './skin.js';
 
 const MARKUP = `
 <div class="glass-hero" aria-label="主图">
@@ -54,8 +55,7 @@ try { localStorage.removeItem('anjian-pet-sprout'); } catch { /* 装饰功能，
 const SPROUT_FADE_AFTER = 5000;   // 浇水互动结束后多久开始渐隐（需求方定）
 const SPROUT_FADE_MS = 800;
 
-// 动效「就绪」标记：页面载入 1 秒后才启用勾选弹跳等交互动效，免得一进页面已勾的框一起跳
-setTimeout(() => document.documentElement.classList.add('gm-ready'), 1000);
+// gm-ready：仅 glass 已挂载后延迟加上（见 syncGlass），非 glass 页不加。
 
 let agentOn = false;
 document.addEventListener('anjian:agent-capability', (e) => {
@@ -79,10 +79,24 @@ function openAgent() {
   else toast('AI 助理还没开启（到用户中心接好模型后可用）');
 }
 
-/** 今日页挂主图；其他页面什么都不做。可重复调用（幂等）。 */
-export function mountGlass() {
+let glassCtl = null;       // 当前团子控制器（含 stop）
+let glassReadyTimer = 0;  // gm-ready 延迟
+let glassWatching = false;
+
+function isTodayPage() {
   const path = location.pathname;
-  if (path !== '/' && path !== '/index.html') return;
+  return path === '/' || path === '/index.html';
+}
+
+function unmountGlass() {
+  clearTimeout(glassReadyTimer); glassReadyTimer = 0;
+  document.documentElement.classList.remove('gm-ready');
+  if (glassCtl) { glassCtl.stop(); glassCtl = null; }
+  document.querySelector('.glass-hero')?.remove();
+  bubbleEl = null;
+}
+
+function mountGlassHero() {
   const head = document.querySelector('main.page > .pagehead');
   if (!head || document.querySelector('.glass-hero')) return;
   const tpl = document.createElement('template');
@@ -92,13 +106,40 @@ export function mountGlass() {
   bubbleEl = hero.querySelector('.bubble');
   paintBubble();
   const pet = hero.querySelector('.pet');
-  const ctl = initHero(hero, pet);
-  initPlay(hero, pet, ctl);
+  glassCtl = initHero(hero, pet);
+  initPlay(hero, pet, glassCtl);
+  // 勾选弹跳等交互动效：挂载 1 秒后再开，避免一进页已勾框齐跳
+  glassReadyTimer = setTimeout(() => {
+    if (getSkin() === 'glass' && document.querySelector('.glass-hero')) {
+      document.documentElement.classList.add('gm-ready');
+    }
+  }, 1000);
+}
+
+/** 按当前皮肤同步主图：仅今日页 + getSkin()==='glass' 才挂；否则卸掉。可重复调用（幂等）。 */
+function syncGlass() {
+  if (!isTodayPage() || getSkin() !== 'glass') {
+    unmountGlass();
+    return;
+  }
+  if (!document.querySelector('.glass-hero')) mountGlassHero();
+}
+
+/** nav 入口：同步一次，并监听本页/跨页换肤。 */
+export function mountGlass() {
+  syncGlass();
+  if (glassWatching) return;
+  glassWatching = true;
+  new MutationObserver(syncGlass).observe(document.documentElement, { attributeFilter: ['data-skin'] });
+  window.addEventListener('storage', (e) => {
+    if (e.key === 'anjian-skin' || e.key === 'anjian-theme' || e.key === 'anjian-scene') syncGlass();
+  });
 }
 
 /* ── 团子的自主动作（移植 hero.js），返回一个控制器给「和团子玩」用 ── */
 function initHero(hero, pet) {
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let alive = true;
   let mv = null, x = 120, target = null, until = 0, queue = [], lastAct = '', timers = [], arrive = null, reserve = () => 0;
   const ACTS = ['walk', 'trot', 'run', 'a-doze', 'a-stretch', 'a-hop', 'a-wiggle', 'a-lean', 'a-hum',
     'r-squash', 'r-purr', 'r-drink', 'r-chew', 'r-giggle', 'r-roll', 'r-angry', 'r-sulk', 'r-happy'];
@@ -140,7 +181,7 @@ function initHero(hero, pet) {
     else if (a === 'zoom') { const far = x < w / 2 ? w * rnd(.7, .9) : w * rnd(.05, .25); queue = [lim(x + (far - x) * rnd(.3, .6))]; if (Math.random() < .5) queue.push(lim(far)); move(far, 'run'); }
   }
   function tick(ts) {
-    if (!document.body.contains(pet)) return;
+    if (!alive || !document.body.contains(pet)) return;
     if (target !== null) {
       if (mv.t0 === null) mv.t0 = ts;
       const e = (ts - mv.t0) / 1000 / mv.T, k = Math.floor(e), ph = e - k;
@@ -153,7 +194,7 @@ function initHero(hero, pet) {
     requestAnimationFrame(tick);
   }
   pet.style.transform = `translateX(${x}px)`;
-  requestAnimationFrame((ts) => { until = ts + 2500; requestAnimationFrame(tick); });
+  requestAnimationFrame((ts) => { if (!alive) return; until = ts + 2500; requestAnimationFrame(tick); });
   return {
     get x() { return x; },
     lim,
@@ -174,9 +215,11 @@ function initHero(hero, pet) {
     jump() {
       target = null; queue = []; arrive = null; clearAct();
       pet.classList.remove('jump'); void pet.offsetWidth; pet.classList.add('jump');
-      setTimeout(() => pet.classList.remove('jump'), 620);
+      setTimeout(() => { if (alive) pet.classList.remove('jump'); }, 620);
       until = performance.now() + 5000;
     },
+    /** 卸掉主图前调用：停 rAF 与动作定时器 */
+    stop() { alive = false; target = null; queue = []; arrive = null; clearAct(); },
   };
 }
 
