@@ -7,6 +7,7 @@ import { todayCN, isDate } from '../lib/dates.js';
 import { isEventType } from '../lib/vocab.js';
 import { deriveForEvent, recalcPreview, applyRecalc, recomputeForDeadline, hasManualParams, enrichDeadlineRow } from '../lib/engine.js';
 import { suggestPrecondition, PRECONDITION_SUGGESTION_REASON } from '../lib/precondition-suggest.js';
+import { onEventCreated, onDeadlineSettled, onTaskSettled } from '../lib/case-linkage.js';
 import { parseQuick, llmReady } from '../lib/llm.js';
 import { normalizeDate, normalizeTime } from '../lib/cn-datetime.js';
 import {
@@ -74,7 +75,8 @@ export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 
     const caseRow = db.prepare('SELECT * FROM cases WHERE id = ?').get(c.id);
     const derived = deriveForEvent(row, caseRow, actor);
     const precondition_suggestion = suggestPrecondition(b.type, caseRow);
-    return { row, derived, precondition_suggestion };
+    const { stage_suggestion, dismissed_inbox } = onEventCreated({ event: row, caseRow, derived, actor });
+    return { row, derived, precondition_suggestion, stage_suggestion, dismissed_inbox };
   });
 }
 
@@ -172,7 +174,7 @@ export function createWorklogRecord({ caseId = null, payload, actor = 'web', cre
 // ---------- events ----------
 r.post('/cases/:id/events', (req, res) => {
   try {
-    const { row, derived, precondition_suggestion } = createEventRecord({
+    const { row, derived, precondition_suggestion, stage_suggestion, dismissed_inbox } = createEventRecord({
       caseId: Number(req.params.id),
       payload: req.body,
       actor: req.actor,
@@ -185,7 +187,14 @@ r.post('/cases/:id/events', (req, res) => {
         due_on: deadline.due_on,
         missing_years: deadline.coverage_missing_years || [],
       }));
-    res.json({ ...row, derived, ...(coverage_warnings.length ? { coverage_warnings } : {}), ...(precondition_suggestion ? { precondition_suggestion } : {}) });
+    res.json({
+      ...row,
+      derived,
+      ...(coverage_warnings.length ? { coverage_warnings } : {}),
+      ...(precondition_suggestion ? { precondition_suggestion } : {}),
+      ...(stage_suggestion ? { stage_suggestion } : {}),
+      dismissed_inbox,
+    });
   } catch (error) {
     responseError(res, error);
   }
@@ -354,6 +363,7 @@ r.patch('/deadlines/:id', (req, res) => {
     sets.push("done_at = datetime('now','+8 hours')");
   }
   let updated;
+  let deadlineLinkage = { dismissed_inbox: [], linked_open_tasks: [] };
   // 身份上下文与业务写同事务：一次 PATCH 可能连改两轮（先落手动参数，再由引擎按参数
   // 重算届满日），两轮变更同属一个 actor，必须记在同一上下文里，故整段包起来。
   withChangeContext({ actor: req.actor }, () => {
@@ -373,9 +383,12 @@ r.patch('/deadlines/:id', (req, res) => {
       audit(req.actor, 'manual-params', 'deadline', row.id,
         `${touchedManual.join(',')} → ${updated.due_on}${updated.override_reason ? '｜理由：' + updated.override_reason : ''}`);
     }
+    if (row.status !== updated.status && ['done', 'waived'].includes(updated.status)) {
+      deadlineLinkage = onDeadlineSettled({ deadline: updated, newStatus: updated.status, actor: req.actor });
+    }
     audit(req.actor, 'update', 'deadline', row.id, Object.keys(b).join(','));
   });
-  res.json(enrichDeadlineRow(updated));
+  res.json({ ...enrichDeadlineRow(updated), ...deadlineLinkage });
 });
 
 r.delete('/deadlines/:id', (req, res) => {
@@ -412,6 +425,59 @@ r.post('/tasks', (req, res) => {
   } catch (error) {
     responseError(res, error);
   }
+});
+
+r.post('/tasks/batch-settle', (req, res) => {
+  const b = req.body || {};
+  const status = b.status;
+  if (!['done', 'dropped'].includes(status)) {
+    return res.status(400).json({ error: 'status 须为 done 或 dropped' });
+  }
+  const rawIds = b.ids;
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    return res.status(400).json({ error: 'ids 须为非空数组' });
+  }
+  if (rawIds.length > 200) {
+    return res.status(400).json({ error: '单次最多处理 200 条待办' });
+  }
+  const nums = rawIds.map((x) => Number(x));
+  if (nums.some((n) => !Number.isInteger(n) || n <= 0)) {
+    return res.status(400).json({ error: 'ids 须为正整数' });
+  }
+  const ids = [...new Set(nums)];
+  const updated_ids = [];
+  const skipped_ids = [];
+  const completion_worklogs = [];
+  const dismissed_inbox = [];
+  withChangeContext({ actor: req.actor }, () => {
+    for (const id of ids) {
+      const current = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
+      if (!current || current.status !== 'open') {
+        skipped_ids.push(id);
+        continue;
+      }
+      if (status === 'done') {
+        db.prepare("UPDATE tasks SET status = 'done', done_at = datetime('now','+8 hours') WHERE id = ? AND status = 'open'").run(id);
+      } else {
+        db.prepare("UPDATE tasks SET status = 'dropped', done_at = '' WHERE id = ? AND status = 'open'").run(id);
+      }
+      const updated = taskView(id);
+      updated_ids.push(id);
+      audit(req.actor, 'batch-settle', 'task', id, status);
+      if (status === 'done') {
+        const log = createWorklogRecord({
+          caseId: updated.case_id,
+          payload: { worked_on: todayCN(), content: `完成待办：${updated.title}` },
+          actor: req.actor,
+          createdBy: 'manual',
+        });
+        completion_worklogs.push(log);
+      }
+      const linkage = onTaskSettled({ task: updated, newStatus: status, actor: req.actor });
+      dismissed_inbox.push(...linkage.dismissed_inbox);
+    }
+  });
+  res.json({ updated_ids, skipped_ids, completion_worklogs, dismissed_inbox });
 });
 
 r.patch('/tasks/:id', (req, res) => {
@@ -460,6 +526,7 @@ r.patch('/tasks/:id', (req, res) => {
   const wantsDone = b.status === 'done';
   let updated;
   let completionWorklog = null;
+  let taskLinkage = { dismissed_inbox: [] };
   withChangeContext({ actor: req.actor }, () => {
     const current = db.prepare('SELECT * FROM tasks WHERE id = ?').get(row.id);
     const txSets = [...sets];
@@ -480,8 +547,11 @@ r.patch('/tasks/:id', (req, res) => {
         createdBy: 'manual',
       });
     }
+    if (current.status !== updated.status && ['done', 'dropped'].includes(updated.status)) {
+      taskLinkage = onTaskSettled({ task: updated, newStatus: updated.status, actor: req.actor });
+    }
   });
-  res.json({ ...updated, completion_worklog: completionWorklog });
+  res.json({ ...updated, completion_worklog: completionWorklog, dismissed_inbox: taskLinkage.dismissed_inbox });
 });
 
 r.delete('/tasks/:id', (req, res) => {
@@ -645,7 +715,13 @@ r.post('/quick', (req, res) => {
           note: b.text.trim(),
         },
       });
-      return res.json({ kind: 'hearing', row: result.row, derived: result.derived });
+      return res.json({
+        kind: 'hearing',
+        row: result.row,
+        derived: result.derived,
+        ...(result.stage_suggestion ? { stage_suggestion: result.stage_suggestion } : {}),
+        dismissed_inbox: result.dismissed_inbox,
+      });
     } catch (error) {
       return responseError(res, error);
     }

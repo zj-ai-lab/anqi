@@ -1,8 +1,9 @@
 import { Router } from 'express';
 import express from 'express';
 import fs from 'node:fs';
-import { db, audit, withImmediateTransaction } from '../db.js';
+import { db, audit, withImmediateTransaction, withChangeContext } from '../db.js';
 import { todayCN, isDate } from '../lib/dates.js';
+import { onFeeSettled } from '../lib/case-linkage.js';
 import {
   openSecureFile,
   removeSecureCreatedFile,
@@ -487,9 +488,17 @@ r.patch('/fees/:id', (req, res) => {
   if (!sets.length) return res.status(400).json({ error: '无可更新字段' });
   if (settlementFactsChanged) sets.push('version = version + 1');
 
-  db.prepare(`UPDATE fee_items SET ${sets.join(', ')} WHERE id = ?`).run(...args, row.id);
-  audit(req.actor, 'update', 'fee', row.id, Object.keys(body).join(','));
-  res.json(db.prepare('SELECT * FROM fee_items WHERE id = ?').get(row.id));
+  let updated;
+  let linkage = { dismissed_inbox: [], linked_open_tasks: [] };
+  withChangeContext({ actor: req.actor }, () => {
+    db.prepare(`UPDATE fee_items SET ${sets.join(', ')} WHERE id = ?`).run(...args, row.id);
+    audit(req.actor, 'update', 'fee', row.id, Object.keys(body).join(','));
+    updated = db.prepare('SELECT * FROM fee_items WHERE id = ?').get(row.id);
+    if (statusChanged && ['paid', 'waived'].includes(nextStatus)) {
+      linkage = onFeeSettled({ fee: updated, newStatus: nextStatus, actor: req.actor });
+    }
+  });
+  res.json({ ...updated, ...linkage });
 });
 
 r.delete('/fees/:id', (req, res) => {

@@ -268,6 +268,7 @@ function inboxRow(i) {
       p.basis ? el('div', { class: 'inb-src' }, `依据：${p.basis}`) : null,
       i.change_summary ? el('div', { class: 'inb-src' }, `↻ ${i.change_summary}`) : null,
       el('div', { class: 'inb-src' }, `来源：${i.source}`, i.case_name ? ` · ${i.case_name}` : '',
+        i.stage ? ` · ${i.stage}` : '',
         // seen_count 自增的含义按来源分叉：L2 的「周检」是真的周期性重复扫描命中；
         // agent-propose 的 seen_count 自增来自模型在同一个 turn 内对同一 proposal_id
         // 的重试（见 recommendations.js enqueueAgentProposal 的 coalesced 分支），

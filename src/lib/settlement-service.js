@@ -17,6 +17,7 @@ import {
   formatSettlementPercentBps,
 } from './settlement-view.js';
 import { isExternalCollectedFee } from './fee-accounting.js';
+import { onFeeSettled } from './case-linkage.js';
 
 const PLAN_STATUSES = new Set(['assigned', 'not_applicable']);
 const PLAN_CHOICES = new Set(['initial', 'keep_current', 'adopt_latest', 'not_applicable']);
@@ -1070,7 +1071,12 @@ export function confirmSettlement(feeId, body, actor) {
 
     audit(actor, 'settlement_confirm', 'fee_settlement', runId,
       `fee:${fee.id};kind:${request.run_kind};source:${request.source_run_id ?? ''};fee_version:${fee.version};snapshots:${preview.settlements.length}`);
-    return runResult(runId, false);
+    const result = runResult(runId, false);
+    if (request.target_status === 'paid') {
+      const linkage = onFeeSettled({ fee: getFee(fee.id), newStatus: 'paid', actor });
+      return { ...result, linkage };
+    }
+    return result;
   });
 }
 
@@ -1183,7 +1189,9 @@ export function voidFee(feeId, body, actor) {
     ).run(fee.id, fee.version);
     if (updated.changes !== 1) fail(409, 'fee_version_conflict', '款项版本已变化，请刷新后重试');
     audit(actor, 'void', 'fee', fee.id, reason);
-    return enrichFeeForRead(getFee(fee.id));
+    const updatedFee = getFee(fee.id);
+    const linkage = onFeeSettled({ fee: updatedFee, newStatus: 'waived', actor });
+    return { ...enrichFeeForRead(updatedFee), linkage };
   });
 }
 

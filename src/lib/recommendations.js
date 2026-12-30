@@ -137,9 +137,14 @@ function markerFor(caseId, recommendation = {}) {
   }
 
   const intentKey = `v1:${intent}${subjectId === null ? '' : `:${subjectId}`}`;
+  const subjectEntity = intent === 'fee.collect' ? 'fee' : intent === 'task.follow_up' ? 'task' : '';
   return {
     intent,
     intentKey,
+    caseStage: currentCase.stage || '',
+    caseStatus: currentCase.status,
+    subjectEntity,
+    subjectEntityId: subjectId,
     // 完整状态只在内存中参与 hash；持久化层只保存不可逆的组件摘要。
     stateMarker: Object.fromEntries(
       Object.entries(state).map(([key, value]) => [key, stateSummary(value)])
@@ -217,6 +222,9 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
 
   return withImmediateTransaction(() => {
     releaseDueSnoozes();
+    if (spec.caseStatus !== 'active') {
+      return { created: false, outcome: 'suppressed', reason: 'case_inactive', item_id: null, item: null };
+    }
     const scope = ['llm-suggest', 'task', caseId, spec.intentKey];
     const active = db.prepare(
       `SELECT * FROM inbox
@@ -232,15 +240,16 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
       }
 
       // pending/snoozed 期间案件已变化：保留同一张卡，但刷新建议和非敏感状态摘要。
-      // 若案件状态回到了已有历史裁决，则收起旧卡并沿用那次裁决，避免唯一键冲突。
+      // 若案件状态回到了已有历史人工裁决，则收起旧卡并沿用那次裁决，避免唯一键冲突。
       const remembered = db.prepare(
         `SELECT * FROM inbox
           WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=? AND id<>?
+            AND closed_by<>'system'
           ORDER BY id DESC LIMIT 1`
       ).get(...scope, spec.stateFingerprint, active.id);
       if (remembered) {
         db.prepare(
-          `UPDATE inbox SET status='declined',decision_reason='系统收起：当前状态已有历史裁决',
+          `UPDATE inbox SET status='declined',closed_by='system',decision_reason='系统收起：当前状态已有历史裁决',
              snooze_until='',decided_at=datetime('now','+8 hours'),last_seen_at=datetime('now','+8 hours')
            WHERE id=? AND status IN ('pending','snoozed')`
         ).run(active.id);
@@ -256,11 +265,13 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
         ? changeSummary(active.state_marker, spec.stateMarker)
         : '已按当前案件状态刷新建议';
       db.prepare(
-        `UPDATE inbox SET payload=?,source_ref=?,content_key=?,state_fingerprint=?,state_marker=?,
+        `UPDATE inbox SET payload=?,source_ref=?,stage=?,subject_entity=?,subject_entity_id=?,
+           content_key=?,state_fingerprint=?,state_marker=?,
            change_summary=?,seen_count=seen_count+1,last_seen_at=datetime('now','+8 hours')
          WHERE id=? AND status IN ('pending','snoozed')`
       ).run(
-        JSON.stringify(cleanPayload), sourceRef, contentKey, spec.stateFingerprint,
+        JSON.stringify(cleanPayload), sourceRef, spec.caseStage, spec.subjectEntity, spec.subjectEntityId,
+        contentKey, spec.stateFingerprint,
         JSON.stringify(spec.stateMarker), summary, active.id
       );
       const refreshed = db.prepare('SELECT * FROM inbox WHERE id=?').get(active.id);
@@ -301,6 +312,7 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
     const sameState = db.prepare(
       `SELECT * FROM inbox
         WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=?
+          AND closed_by<>'system'
         ORDER BY id DESC LIMIT 1`
     ).get(...scope, spec.stateFingerprint);
     if (sameState) {
@@ -308,6 +320,29 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
       const reason = sameState.status === 'declined' ? 'declined_same_state' : 'decided_same_state';
       audit(actor, 'inbox-suppress', 'inbox', sameState.id, `${spec.intentKey}:${reason}`);
       return publicResult(sameState, 'suppressed', reason);
+    }
+
+    // 系统自动收起不代表用户负反馈；若同指纹行曾被系统收起，复开原行避免撞唯一键。
+    const systemClosed = db.prepare(
+      `SELECT * FROM inbox
+        WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=?
+          AND status='declined' AND closed_by='system'
+        ORDER BY id DESC LIMIT 1`
+    ).get(...scope, spec.stateFingerprint);
+    if (systemClosed) {
+      db.prepare(
+        `UPDATE inbox
+            SET status='pending',closed_by='',decision_reason='',snooze_until='',decided_at='',
+                payload=?,source_ref=?,stage=?,subject_entity=?,subject_entity_id=?,content_key=?,
+                state_marker=?,seen_count=seen_count+1,last_seen_at=datetime('now','+8 hours')
+          WHERE id=?`
+      ).run(
+        JSON.stringify(cleanPayload), sourceRef, spec.caseStage, spec.subjectEntity, spec.subjectEntityId,
+        contentKey, JSON.stringify(spec.stateMarker), systemClosed.id
+      );
+      const reopened = db.prepare('SELECT * FROM inbox WHERE id=?').get(systemClosed.id);
+      audit(actor, 'inbox-reopen', 'inbox', reopened.id, `${spec.intentKey}:system_closed_reopen`);
+      return { created: true, outcome: 'reproposed_after_state_change', reason: '', item_id: reopened.id, item: reopened };
     }
 
     // 旧版无可靠 intent/state：独立的 suppression 既不伪造历史指纹，也长期保留负反馈。
@@ -335,11 +370,13 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
     const summary = previous ? changeSummary(previous.state_marker, spec.stateMarker) : '';
     const info = db.prepare(
       `INSERT INTO inbox
-        (kind,payload,source,source_ref,case_id,intent_key,content_key,state_fingerprint,state_marker,
+        (kind,payload,source,source_ref,case_id,stage,subject_entity,subject_entity_id,
+         intent_key,content_key,state_fingerprint,state_marker,
          last_seen_at,supersedes_inbox_id,change_summary)
-       VALUES ('task',?,'llm-suggest',?,?,?,?,?,?,datetime('now','+8 hours'),?,?)`
+       VALUES ('task',?,'llm-suggest',?,?,?,?,?,?,?,?,?,datetime('now','+8 hours'),?,?)`
     ).run(
-      JSON.stringify(cleanPayload), sourceRef, caseId, spec.intentKey, contentKey,
+      JSON.stringify(cleanPayload), sourceRef, caseId, spec.caseStage, spec.subjectEntity, spec.subjectEntityId,
+      spec.intentKey, contentKey,
       spec.stateFingerprint, JSON.stringify(spec.stateMarker), previous?.id || null, summary
     );
     const row = db.prepare('SELECT * FROM inbox WHERE id=?').get(info.lastInsertRowid);
@@ -432,6 +469,9 @@ export function enqueueAgentProposal({ caseId, proposalId, payload, sourceRef, b
 
   return withImmediateTransaction(() => {
     releaseDueSnoozes();
+    if (currentCase.status !== 'active') {
+      return { created: false, outcome: 'suppressed', reason: 'case_inactive', item_id: null, item: null };
+    }
     const existing = db.prepare(
       `SELECT * FROM inbox
         WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=?
@@ -447,9 +487,9 @@ export function enqueueAgentProposal({ caseId, proposalId, payload, sourceRef, b
 
     const info = db.prepare(
       `INSERT INTO inbox
-        (kind,payload,source,source_ref,case_id,intent_key,content_key,state_fingerprint,last_seen_at)
-       VALUES ('task',?,'agent-propose',?,?,?,?,?,datetime('now','+8 hours'))`
-    ).run(JSON.stringify(cleanPayload), sourceRefText, caseId, intentKey, contentKey, propId);
+        (kind,payload,source,source_ref,case_id,stage,intent_key,content_key,state_fingerprint,last_seen_at)
+       VALUES ('task',?,'agent-propose',?,?,?,?,?,?,datetime('now','+8 hours'))`
+    ).run(JSON.stringify(cleanPayload), sourceRefText, caseId, currentCase.stage || '', intentKey, contentKey, propId);
     const row = db.prepare('SELECT * FROM inbox WHERE id=?').get(info.lastInsertRowid);
     audit(actor, 'create', 'inbox', row.id, `agent-propose:${propId}`);
     return { created: true, outcome: 'created', reason: '', item_id: row.id, item: row };

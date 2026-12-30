@@ -2,6 +2,7 @@ import { api, el, toast, todayStr } from './api.js';
 import { describeConflictShare } from './share-correct.js';
 import { deleteManualShare } from './share-actions.js';
 import { datePrompt } from './dateedit.js';
+import { openBatchSettleTasksModal } from './record-actions.js';
 
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const RUN_LABEL = { receipt: '收款记账', correction: '修改结算', reversal: '撤销收款' };
@@ -932,9 +933,21 @@ async function voidFee(fee, { onChanged = null, reason = '' } = {}) {
     finalReason = values.reason.trim();
     if (!finalReason) return false;
   }
-  await api(`/fees/${fee.id}/void`, { body: { reason: finalReason, version: fee.version } });
-  toast('已作废，款项与结算记录保留 ✓');
+  const result = await api(`/fees/${fee.id}/void`, { body: { reason: finalReason, version: fee.version } });
+  let msg = '已作废，款项与结算记录保留 ✓';
+  if (result.linkage?.dismissed_inbox?.length) {
+    msg += ` · 已收起 ${result.linkage.dismissed_inbox.length} 条催收建议`;
+  }
+  toast(msg);
   await onChanged?.();
+  if (result.linkage?.linked_open_tasks?.length) {
+    await openBatchSettleTasksModal({
+      title: '关联催款待办一并处理？',
+      hint: '这笔款项已作废，以下关联待办仍处于未结状态。',
+      tasks: result.linkage.linked_open_tasks,
+      onChanged,
+    });
+  }
   return true;
 }
 
@@ -1175,7 +1188,11 @@ export async function openFeeSettlement({ fee, onChanged = null, runKind = null,
           status.textContent = '正在事务内重读、重算并写入…';
           try {
             const result = await api(`/fees/${fee.id}/settlements/confirm`, { body: confirmBody });
-            toast(result.idempotent ? '该结算已确认（幂等返回）' : `${RUN_LABEL[runKind]}已确认 ✓`);
+            let msg = result.idempotent ? '该结算已确认（幂等返回）' : `${RUN_LABEL[runKind]}已确认 ✓`;
+            if (result.linkage?.dismissed_inbox?.length) {
+              msg += ` · 已收起 ${result.linkage.dismissed_inbox.length} 条催收建议`;
+            }
+            toast(msg);
             // 撤销已落库；勾了「撤销后作废」就接着作废。作废失败不影响撤销结果，
             // 款项停在待收，行上仍有「作废这笔律师费」可以再点。
             if (runKind === 'reversal' && controls.voidInput?.checked && result.fee) {
@@ -1185,6 +1202,14 @@ export async function openFeeSettlement({ fee, onChanged = null, runKind = null,
             }
             await onChanged?.();
             modal.close(result);
+            if (result.linkage?.linked_open_tasks?.length) {
+              await openBatchSettleTasksModal({
+                title: '关联催款待办一并处理？',
+                hint: '该笔款项已收款，是否一并结清关联催款待办？',
+                tasks: result.linkage.linked_open_tasks,
+                onChanged,
+              });
+            }
           } catch (error) {
             activePreview = null;
             previewBox.replaceChildren();

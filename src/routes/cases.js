@@ -22,6 +22,7 @@ import { procedures, stagesOf, tasksForStage } from '../lib/vocab.js';
 import { criminalFieldKeys, validateCriminalFields } from '../lib/case-fields.js';
 import { missingConditions, conditionChangePreview, reconcileConditions, RULES, recomputeForDeadline, enrichDeadlineRow } from '../lib/engine.js';
 import { computeElapsed } from '../lib/elapsed.js';
+import { onCaseStageChanged, onCaseStatusChanged } from '../lib/case-linkage.js';
 import {
   contentDisposition,
   exportFilename,
@@ -585,6 +586,7 @@ r.patch('/cases/:id', (req, res) => {
 
   // 阶段真变化 → 重置停留计时（D6）
   const stageChanged = 'stage' in b && b.stage !== c.stage;
+  const statusChanged = 'status' in b && b.status !== c.status;
   if (stageChanged) {
     sets.push('stage_entered_at = ?');
     args.push(todayCN());
@@ -593,6 +595,8 @@ r.patch('/cases/:id', (req, res) => {
   // When/Then（D7）：进入新阶段 → 铺模板待办（幂等：同名 open 任务不重复）
   const templated = [];
   let stageChangeLog = null;
+  let stageLinkage = null;
+  let statusLinkage = null;
   // 一次 PATCH 可能同时改案件字段、铺模板待办、写阶段变更日志——三处都属于同一个 actor、
   // 同一次操作，包在同一个事务里既是变更记录的需要，也让它们要么全成要么全不成。
   let nameConflict = false;
@@ -610,6 +614,14 @@ r.patch('/cases/:id', (req, res) => {
 
     if (stageChanged) {
       const proc = 'procedure' in b ? b.procedure : c.procedure;
+      // 先识别旧阶段残留待办并收起过时建议，再铺新阶段模板（免得新模板被误当成残留）。
+      stageLinkage = onCaseStageChanged({
+        caseId: c.id,
+        oldStage: c.stage,
+        newStage: b.stage,
+        procedure: proc,
+        actor: req.actor,
+      });
       for (const title of tasksForStage(proc, b.stage)) {
         const dup = db.prepare("SELECT id FROM tasks WHERE case_id = ? AND title = ? AND status = 'open'").get(c.id, title);
         if (dup) continue;
@@ -628,10 +640,31 @@ r.patch('/cases/:id', (req, res) => {
       stageChangeLog = db.prepare('SELECT * FROM worklog WHERE id = ?').get(logInfo.lastInsertRowid);
       audit(req.actor, 'create', 'worklog', logInfo.lastInsertRowid, `阶段变更 #${c.id} ${c.stage || '∅'}→${b.stage}`);
     }
+    if (statusChanged) {
+      statusLinkage = onCaseStatusChanged({
+        caseId: c.id,
+        oldStatus: c.status,
+        newStatus: b.status,
+        actor: req.actor,
+      });
+    }
   });
   if (nameConflict) return res.status(409).json({ error: '同名案件已存在' });
 
-  res.json({ ...db.prepare('SELECT * FROM cases WHERE id = ?').get(c.id), templated, stage_change_log: stageChangeLog, reconciled });
+  const dismissed_inbox = [
+    ...(stageLinkage?.dismissed_inbox || []),
+    ...(statusLinkage?.dismissed_inbox || []),
+  ];
+  res.json({
+    ...db.prepare('SELECT * FROM cases WHERE id = ?').get(c.id),
+    templated,
+    stage_change_log: stageChangeLog,
+    reconciled,
+    dismissed_inbox,
+    stale_stage_tasks: stageLinkage?.stale_stage_tasks || [],
+    missing_event_suggestion: stageLinkage?.missing_event_suggestion || null,
+    remaining_open_tasks: statusLinkage?.remaining_open_tasks || [],
+  });
 });
 
   return r;

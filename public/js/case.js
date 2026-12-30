@@ -20,7 +20,7 @@ import { mountAgentDrawer } from './agent-drawer.js';
 import { setLawTexts, basisBtn } from './deadline-basis.js';
 import { openTaskModal } from './calendar-task-modal.js';
 import { appendFolderOptions, defaultGroupFor, groupOf, leafName } from './case-folder-picker.js';
-import { settleDeadline, settleTask } from './record-actions.js';
+import { settleDeadline, settleTask, openBatchSettleTasksModal } from './record-actions.js';
 
 await mountNav();
 
@@ -161,6 +161,38 @@ let stopFolderWatch = () => {};
 
 const daysTo = (dateStr, today = todayStr()) => Math.round((new Date(dateStr) - new Date(today)) / 86400000);
 
+function hideLinkageHint() {
+  const box = document.getElementById('linkage-hint');
+  if (!box) return;
+  box.hidden = true;
+  box.replaceChildren();
+}
+
+function showLinkageHint({ title, detail, primaryLabel, onPrimary, dismissLabel = '暂不' }) {
+  const box = document.getElementById('linkage-hint');
+  if (!box) return;
+  const actions = el('div', { class: 'linkage-hint-actions' });
+  if (primaryLabel && onPrimary) {
+    actions.append(el('button', {
+      class: 'btn small primary', type: 'button',
+      onclick: async () => {
+        hideLinkageHint();
+        await onPrimary();
+      },
+    }, primaryLabel));
+  }
+  actions.append(el('button', {
+    class: 'btn small', type: 'button',
+    onclick: () => hideLinkageHint(),
+  }, dismissLabel));
+  box.replaceChildren(
+    el('b', {}, title),
+    ...(detail ? [el('p', { class: 'linkage-hint-body' }, detail)] : []),
+    actions
+  );
+  box.hidden = false;
+}
+
 async function patchCase(body, msg = '已保存 ✓') {
   let r = await api(`/cases/${id}`, { method: 'PATCH', body });
   if (r.needs_confirm) {
@@ -171,9 +203,45 @@ async function patchCase(body, msg = '已保存 ✓') {
   }
   let text = msg;
   if (r.templated?.length) text += ` → 铺 ${r.templated.length} 条模板待办`;
+  if (r.dismissed_inbox?.length) text += ` · 已自动收起 ${r.dismissed_inbox.length} 条过时建议`;
   if (r.stage_change_log) text += ' · 已记入时间线';
   toast(text);
   await load();
+
+  if (r.missing_event_suggestion) {
+    const suggestion = r.missing_event_suggestion;
+    showLinkageHint({
+      title: `尚未登记「${suggestion.event_label}」程序事件`,
+      detail: suggestion.reason,
+      primaryLabel: `去补录「${suggestion.event_label}」`,
+      onPrimary: () => {
+        revealRecordForm('event-form');
+        const typeSelect = document.querySelector('#event-form select[name="type"]');
+        if (typeSelect && [...typeSelect.options].some((o) => o.value === suggestion.suggested_event_type)) {
+          typeSelect.value = suggestion.suggested_event_type;
+        }
+      },
+    });
+  } else if (Object.hasOwn(body, 'stage')) {
+    hideLinkageHint();
+  }
+
+  if (r.stale_stage_tasks?.length) {
+    await openBatchSettleTasksModal({
+      title: '阶段已推进：处理上阶段未结待办',
+      hint: '勾选已经办完或不再需要的待办；未勾选的会继续保留。',
+      tasks: r.stale_stage_tasks,
+      onChanged: load,
+    });
+  } else if (r.remaining_open_tasks?.length) {
+    const word = r.status === 'closed' ? '结案' : '搁置';
+    await openBatchSettleTasksModal({
+      title: `案件已${word}：处理剩余未结待办`,
+      hint: `案件${word}后这些待办已从今日看板隐藏；你可以现在一并核销或保留。`,
+      tasks: r.remaining_open_tasks,
+      onChanged: load,
+    });
+  }
 }
 
 // ---- 表单绑定 ----
@@ -484,6 +552,7 @@ document.getElementById('event-form').addEventListener('submit', async (e) => {
   const parts = [];
   if (nd) parts.push(`派生 ${nd} 条期限`);
   if (nt) parts.push(`${nt} 条录入任务`);
+  if (r.dismissed_inbox?.length) parts.push(`已自动收起 ${r.dismissed_inbox.length} 条过时建议`);
   if (uploaded) parts.push(`${uploaded} 份文书入夹`);
   if (coverageWarnings.length) {
     parts.push(`⚠️ 节假日数据缺 ${coverageWarnings.map((w) => `${w.name}（${w.due_on}，缺 ${w.missing_years.join('、')} 年）`).join('、')}`);
@@ -492,6 +561,15 @@ document.getElementById('event-form').addEventListener('submit', async (e) => {
   e.target.reset();
   await load();
   await loadFiles();
+  if (r.stage_suggestion) {
+    const s = r.stage_suggestion;
+    showLinkageHint({
+      title: `建议推进阶段至「${s.suggested_stage}」`,
+      detail: s.reason,
+      primaryLabel: `推进到「${s.suggested_stage}」`,
+      onPrimary: () => patchCase({ stage: s.suggested_stage }, '阶段已变更 ✓'),
+    });
+  }
 });
 
 document.getElementById('deadline-form').addEventListener('submit', async (e) => {
@@ -854,12 +932,22 @@ function feeWaiverButton(f, refreshFinancials) {
         ? `恢复「${f.label}」为待收？它会重新进入待收与逾期统计，原分成办法仍保留。`
         : `减免「${f.label}」？它会退出待收与逾期统计；本操作不会生成或删除分成，之后可以恢复。`;
       if (!confirm(message)) return;
-      await api(`/fees/${f.id}`, {
+      const result = await api(`/fees/${f.id}`, {
         method: 'PATCH',
         body: { status: restoring ? 'unpaid' : 'waived', version: f.version },
       });
-      toast(restoring ? '已恢复为待收 ✓' : '已减免，可随时恢复 ✓');
+      let msg = restoring ? '已恢复为待收 ✓' : '已减免，可随时恢复 ✓';
+      if (result.dismissed_inbox?.length) msg += ` · 已收起 ${result.dismissed_inbox.length} 条催收建议`;
+      toast(msg);
       await refreshFinancials();
+      if (!restoring && result.linked_open_tasks?.length) {
+        await openBatchSettleTasksModal({
+          title: '关联催款待办一并处理？',
+          hint: '这笔款项已减免，以下关联待办仍处于未结状态。',
+          tasks: result.linked_open_tasks,
+          onChanged: load,
+        });
+      }
     },
   }, restoring ? '恢复待收' : '减免');
 }
@@ -1313,6 +1401,14 @@ function taskRow(t) {
     el('span', { class: 't-chips' },
       t.priority === 'high' ? el('span', { class: 'pill crit' }, '优先') : null,
       t.origin !== 'manual' ? el('span', { class: 'pill acc' }, t.origin === 'llm' ? 'AI' : '模板') : null,
+      (() => {
+        if (!t.stage || !bundle.case.stage || t.stage === bundle.case.stage) return null;
+        const tIdx = bundle.stages.indexOf(t.stage);
+        const cIdx = bundle.stages.indexOf(bundle.case.stage);
+        return tIdx >= 0 && cIdx >= 0 && tIdx < cIdx
+          ? el('span', { class: 'chip c-amber' }, `上阶段 · ${t.stage}`)
+          : null;
+      })(),
       t.plan_date ? el('span', { class: 'chip' }, `计划 ${t.plan_date.slice(5)}`) : null,
       t.due_on ? el('span', { class: dueCls }, `截止 ${t.due_on.slice(5)}`) : null
     ),
