@@ -110,15 +110,30 @@ const thirdNewProposal = enqueueAgentProposal({
 assert.equal(thirdNewProposal.created, true);
 assert.equal(inboxRow(thirdNewProposal.item_id).status, 'pending');
 
-// ---- 用例 4：与既有 L2 case.next_action 去重状态机互不覆盖 ----
-// llm-suggest 与 agent-propose 各自的 source 隔离在唯一索引里；同一案件下两条状态机
-// 各自独立计数、互不覆盖对方的行。
-const llmSuggestion = enqueueLlmSuggestion({
+// ---- 用例 4：跨来源同标题去重 + 异标题状态机互不覆盖 ----
+// Phase 2 起，同一案件下已有未裁决的 agent-propose「核对送达回证」时，llm-suggest 再推
+// 同标题必须被跨来源闸门抑制（duplicate_pending_inbox），避免收件箱出现两张重复卡；
+// 不同标题时两条来源各自独立建行、互不覆盖对方的状态和 intent_key。
+const dupLlmSuggestion = enqueueLlmSuggestion({
   caseId,
-  payload: { title: '核对送达回证', priority: 'normal', basis: 'L2 自动建议' },
+  payload: { title: '核对送达回证', priority: 'normal', basis: 'L2 自动建议（同标题）' },
   recommendation: { intent: 'case.next_action' },
 }, 'test');
-assert.equal(llmSuggestion.created, true, 'llm-suggest 与 agent-propose 是不同 source，应各自建行');
+assert.equal(dupLlmSuggestion.created, false, '同标题未裁决建议不得跨来源重复建卡');
+assert.equal(dupLlmSuggestion.outcome, 'suppressed');
+assert.equal(dupLlmSuggestion.reason, 'duplicate_pending_inbox');
+assert.equal(
+  db.prepare("SELECT COUNT(*) c FROM inbox WHERE source='llm-suggest' AND case_id=?").get(caseId).c,
+  0,
+  '跨来源抑制后不应新增 llm-suggest 行'
+);
+
+const llmSuggestion = enqueueLlmSuggestion({
+  caseId,
+  payload: { title: '准备庭前质证提纲', priority: 'normal', basis: 'L2 自动建议' },
+  recommendation: { intent: 'case.next_action' },
+}, 'test');
+assert.equal(llmSuggestion.created, true, 'llm-suggest 与 agent-propose 不同标题时应各自建行');
 assert.equal(
   db.prepare("SELECT COUNT(*) c FROM inbox WHERE source='llm-suggest' AND case_id=?").get(caseId).c,
   1

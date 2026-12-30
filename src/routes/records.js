@@ -480,10 +480,28 @@ r.post('/tasks/batch-settle', (req, res) => {
   res.json({ updated_ids, skipped_ids, completion_worklogs, dismissed_inbox });
 });
 
-r.patch('/tasks/:id', (req, res) => {
-  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
-  if (!row) return res.status(404).json({ error: '待办不存在' });
-  const b = req.body || {};
+export function updateTaskRecord({
+  caseId = null,
+  taskId,
+  payload,
+  actor = 'web',
+  worklogCreatedBy = 'manual',
+  allowCrossCase = false,
+}) {
+  const normalizedTaskId = Number(taskId);
+  if (!Number.isInteger(normalizedTaskId) || normalizedTaskId <= 0) {
+    throw recordError('待办 id 非法', 400, 'task_id_invalid');
+  }
+  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(normalizedTaskId);
+  if (!row) throw recordError('待办不存在', 404, 'task_not_found');
+  if (!allowCrossCase) {
+    if (caseId !== null) {
+      if (row.case_id !== caseId) throw recordError('待办不存在或不属于该案件', 404, 'task_not_found');
+    } else if (row.case_id !== null) {
+      throw recordError('不能修改属于具体案件的待办', 403, 'case_id_required');
+    }
+  }
+  const b = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
   const sets = [];
   const args = [];
   const hasPlanDate = Object.hasOwn(b, 'plan_date');
@@ -495,10 +513,10 @@ r.patch('/tasks/:id', (req, res) => {
   let clampedPlanDate = false;
   let clampedDueOn = false;
   for (const [field, value] of [['plan_date', planDate], ['due_on', dueOn]]) {
-    if (value !== '' && !isDate(value)) return res.status(400).json({ error: `${field} 须为 YYYY-MM-DD` });
+    if (value !== '' && !isDate(value)) throw recordError(`${field} 须为 YYYY-MM-DD`);
   }
   if (hasPlanDate && hasDueOn && planDate && dueOn && planDate > dueOn) {
-    return res.status(400).json({ error: 'plan_date 不得晚于 due_on' });
+    throw recordError('plan_date 不得晚于 due_on');
   }
   if (hasPlanDate && !hasDueOn && planDate && dueOn && planDate > dueOn) {
     dueOn = planDate;
@@ -508,8 +526,8 @@ r.patch('/tasks/:id', (req, res) => {
     planDate = dueOn;
     clampedPlanDate = true;
   }
-  if (dueTime !== '' && !isTime(dueTime)) return res.status(400).json({ error: 'due_time 须为 HH:MM' });
-  if (dueTime && !dueOn && hasDueTime) return res.status(400).json({ error: 'due_time 需要先填写 due_on' });
+  if (dueTime !== '' && !isTime(dueTime)) throw recordError('due_time 须为 HH:MM');
+  if (dueTime && !dueOn && hasDueTime) throw recordError('due_time 需要先填写 due_on');
   if (!dueOn) dueTime = '';
   if (hasPlanDate) { sets.push('plan_date = ?'); args.push(planDate); }
   if (hasDueOn || clampedDueOn) { sets.push('due_on = ?'); args.push(dueOn); }
@@ -517,18 +535,21 @@ r.patch('/tasks/:id', (req, res) => {
   if (hasDueTime || (!dueOn && row.due_time)) { sets.push('due_time = ?'); args.push(dueTime); }
   for (const f of ['title', 'priority', 'status', 'note', 'stage']) {
     if (!(f in b)) continue;
-    if (f === 'status' && !['open', 'done', 'dropped'].includes(b.status)) return res.status(400).json({ error: 'status 非法' });
-    if (f === 'priority' && !['high', 'normal', 'low'].includes(b.priority)) return res.status(400).json({ error: 'priority 非法' });
+    if (f === 'status' && !['open', 'done', 'dropped'].includes(b.status)) throw recordError('status 非法');
+    if (f === 'priority' && !['high', 'normal', 'low'].includes(b.priority)) throw recordError('priority 非法');
     sets.push(`${f} = ?`);
     args.push(b[f] ?? '');
   }
-  if (!sets.length) return res.status(400).json({ error: '无可更新字段' });
+  if (!sets.length) throw recordError('无可更新字段');
   const wantsDone = b.status === 'done';
+  const skipWorklog = b.skip_worklog === true;
+  let previousStatus = row.status;
   let updated;
   let completionWorklog = null;
   let taskLinkage = { dismissed_inbox: [] };
-  withChangeContext({ actor: req.actor }, () => {
+  withChangeContext({ actor }, () => {
     const current = db.prepare('SELECT * FROM tasks WHERE id = ?').get(row.id);
+    previousStatus = current.status;
     const txSets = [...sets];
     const txArgs = [...args];
     const isCompleting = wantsDone && current.status !== 'done';
@@ -537,21 +558,45 @@ r.patch('/tasks/:id', (req, res) => {
     if ('status' in b && b.status !== 'done' && current.status === 'done') txSets.push("done_at = ''");
     db.prepare(`UPDATE tasks SET ${txSets.join(', ')} WHERE id = ?`).run(...txArgs, row.id);
     updated = taskView(row.id);
-    audit(req.actor, 'update', 'task', row.id, Object.keys(b).join(','));
-    if (isCompleting) {
+    audit(actor, 'update', 'task', row.id, Object.keys(b).join(','));
+    if (isCompleting && !skipWorklog) {
       const content = `完成待办：${updated.title}`;
       completionWorklog = createWorklogRecord({
         caseId: updated.case_id,
         payload: { worked_on: todayCN(), content },
-        actor: req.actor,
-        createdBy: 'manual',
+        actor,
+        createdBy: worklogCreatedBy,
       });
     }
     if (current.status !== updated.status && ['done', 'dropped'].includes(updated.status)) {
-      taskLinkage = onTaskSettled({ task: updated, newStatus: updated.status, actor: req.actor });
+      taskLinkage = onTaskSettled({ task: updated, newStatus: updated.status, actor });
     }
   });
-  res.json({ ...updated, completion_worklog: completionWorklog, dismissed_inbox: taskLinkage.dismissed_inbox });
+  return {
+    task: updated,
+    previous_status: previousStatus,
+    completion_worklog: completionWorklog,
+    dismissed_inbox: taskLinkage.dismissed_inbox,
+  };
+}
+
+r.patch('/tasks/:id', (req, res) => {
+  try {
+    const result = updateTaskRecord({
+      taskId: req.params.id,
+      payload: req.body,
+      actor: req.actor,
+      worklogCreatedBy: 'manual',
+      allowCrossCase: true,
+    });
+    res.json({
+      ...result.task,
+      completion_worklog: result.completion_worklog,
+      dismissed_inbox: result.dismissed_inbox,
+    });
+  } catch (error) {
+    responseError(res, error);
+  }
 });
 
 r.delete('/tasks/:id', (req, res) => {

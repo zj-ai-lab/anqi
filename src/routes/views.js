@@ -451,4 +451,32 @@ r.post('/inbox/:id/snooze', (req, res) => {
   }
 });
 
+// 恢复系统或 AI 助理自动收起的建议（人工弃置的建议不可经此入口复开）
+r.post('/inbox/:id/reopen', (req, res) => {
+  const row = db.prepare('SELECT * FROM inbox WHERE id = ?').get(req.params.id);
+  if (!row) return res.status(404).json({ error: '收件不存在' });
+  if (row.status !== 'declined' || row.closed_by !== 'system') {
+    return res.status(409).json({ error: '只能恢复系统或 AI 自动收起的建议', code: 'inbox_not_reopenable' });
+  }
+  try {
+    const item = withImmediateTransaction(() => {
+      const info = db.prepare(
+        `UPDATE inbox
+            SET status='pending', closed_by='', decision_reason='', decided_at='', snooze_until=''
+          WHERE id=? AND status='declined' AND closed_by='system'`
+      ).run(row.id);
+      if (info.changes !== 1) {
+        const error = new Error('只能恢复系统或 AI 自动收起的建议');
+        error.code = 'inbox_not_reopenable';
+        throw error;
+      }
+      audit(req.actor, 'inbox-reopen', 'inbox', row.id, row.source);
+      return db.prepare('SELECT * FROM inbox WHERE id = ?').get(row.id);
+    });
+    res.json({ ok: true, item });
+  } catch (error) {
+    res.status(error.code === 'inbox_not_reopenable' ? 409 : 400).json({ error: error.message, code: error.code });
+  }
+});
+
 export default r;

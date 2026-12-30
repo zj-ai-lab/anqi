@@ -80,6 +80,7 @@ const ATTACHMENT_ID_RE = /^sha256:[a-f0-9]{64}$/u;
 const DIRECT_RECORDS = {
   anqi_worklog_add: ['worklog', '日志'], anqi_task_add: ['tasks', '待办'], anqi_event_add: ['events', '开庭/事件'],
   anqi_contact_upsert: ['contacts', '联系人'], anqi_fact_add: ['facts', '事实'], anqi_deadline_add: ['deadlines', '期限'],
+  anqi_task_update: ['tasks', '待办'], anqi_inbox_dismiss: ['inbox', '建议'],
 };
 
 const GLOBAL_ENDPOINT_CONTRACT = ['/api/agent/global/start', '/api/agent/global/prompt', '/api/agent/global/cancel', '/api/agent/global/approval-tier', '/api/agent/global/events'];
@@ -672,14 +673,39 @@ async function createAgentDrawer() {
     if (!mapping) return;
     const value = readToolJson(resultData);
     const item = value?.item;
-    if ((!value?.created && value?.outcome !== 'updated') || !item?.id) return;
+    if ((!value?.created && value?.outcome !== 'updated' && value?.outcome !== 'dismissed') || !item?.id) return;
     const caseIdValue = value.case_id == null ? null : Number(value.case_id);
-    const outcomeLabel = value.outcome === 'updated' ? '已更新 · ' : '';
+    const outcomeLabel = name === 'anqi_inbox_dismiss'
+      ? '已收起 · '
+      : (name === 'anqi_task_update' && item.status === 'done'
+          ? '已核销 · '
+          : (name === 'anqi_task_update' && item.status === 'dropped'
+              ? '已放弃 · '
+              : (value.outcome === 'updated' ? '已更新 · ' : '')));
     const row = el('div', { class: 'agent-round-record' },
       el('span', {}, `[${value.case_name || '所务'}] ${outcomeLabel}${mapping[1]} · ${String(item.content || item.title || item.name || [item.occurred_on, item.occurred_time, item.location].filter(Boolean).join(' ') || item.role || '').slice(0, 100)}`),
       ...(caseIdValue ? [el('a', { href: `/case.html?id=${encodeURIComponent(caseIdValue)}`, target: '_blank', rel: 'noopener' }, '打开案件')] : []),
     );
-    if (value.outcome !== 'updated') {
+    if (name === 'anqi_inbox_dismiss') {
+      const undo = el('button', { class: 'btn small danger', type: 'button', onclick: async () => {
+        await api(`/inbox/${item.id}/reopen`, { method: 'POST', body: {} });
+        row.classList.add('is-revoked');
+        undo.disabled = true; undo.textContent = '已恢复';
+        document.dispatchEvent(new CustomEvent('anjian:changed'));
+      } }, '撤销');
+      row.append(undo);
+    } else if (name === 'anqi_task_update' && value.previous_status === 'open' && ['done', 'dropped'].includes(item.status)) {
+      const undo = el('button', { class: 'btn small danger', type: 'button', onclick: async () => {
+        await api(`/tasks/${item.id}`, { method: 'PATCH', body: { status: 'open' } });
+        if (value.completion_worklog_id) {
+          await api(`/worklog/${value.completion_worklog_id}`, { method: 'DELETE' });
+        }
+        row.classList.add('is-revoked');
+        undo.disabled = true; undo.textContent = '已撤销';
+        document.dispatchEvent(new CustomEvent('anjian:changed'));
+      } }, '撤销');
+      row.append(undo);
+    } else if (value.outcome !== 'updated') {
       const deletePath = {
         worklog: '/worklog/', tasks: '/tasks/', events: '/events/', contacts: '/contacts/', facts: '/facts/', deadlines: '/deadlines/',
       }[mapping[0]];
@@ -694,6 +720,7 @@ async function createAgentDrawer() {
     }
     roundRecords.hidden = false;
     roundRecords.append(row); scrollLogDown();
+    document.dispatchEvent(new CustomEvent('anjian:changed'));
   }
 
   function removeCard(interactionId) {

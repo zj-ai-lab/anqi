@@ -189,6 +189,39 @@ function touchInbox(row) {
   ).run(row.id);
 }
 
+// 统一去重闸门（Phase 2）：对照正式待办表（未结 / 本阶段已完成），避免 llm-suggest
+// 和 agent-propose 再次推荐已经在办或刚做完的同一事项。
+function findDuplicateTaskState(caseId, contentKey, currentCase) {
+  if (!contentKey) return null;
+  const openTasks = db.prepare("SELECT id, title FROM tasks WHERE case_id = ? AND status = 'open'").all(caseId);
+  const openMatch = openTasks.find((row) => recommendationContentKey(row.title) === contentKey);
+  if (openMatch) return { reason: 'already_open_task', task: openMatch };
+
+  const doneTasks = db.prepare(
+    "SELECT id, title, stage, done_at FROM tasks WHERE case_id = ? AND status = 'done' ORDER BY id DESC LIMIT 50"
+  ).all(caseId);
+  const stageEnteredAt = currentCase?.stage_entered_at || '';
+  const currentStage = currentCase?.stage || '';
+  const doneMatch = doneTasks.find((row) => {
+    if (recommendationContentKey(row.title) !== contentKey) return false;
+    if (currentStage && row.stage && row.stage === currentStage) return true;
+    const doneDate = String(row.done_at || '').slice(0, 10);
+    return Boolean(stageEnteredAt && doneDate && doneDate >= stageEnteredAt);
+  });
+  if (doneMatch) return { reason: 'already_done_task', task: doneMatch };
+  return null;
+}
+
+function findPendingInboxByContent(caseId, otherSource, contentKey) {
+  if (!contentKey) return null;
+  return db.prepare(
+    `SELECT * FROM inbox
+      WHERE case_id = ? AND kind = 'task' AND source = ?
+        AND status IN ('pending', 'snoozed') AND content_key = ?
+      ORDER BY id DESC LIMIT 1`
+  ).get(caseId, otherSource, contentKey) || null;
+}
+
 function publicResult(row, outcome, reason = '') {
   return {
     created: false,
@@ -307,6 +340,19 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
         touchInbox(legacyAccepted);
         return publicResult(legacyAccepted, 'suppressed', 'accepted_open');
       }
+    }
+
+    const currentCase = caseRow.get(caseId);
+    const dupTask = findDuplicateTaskState(caseId, contentKey, currentCase);
+    if (dupTask) {
+      audit(actor, 'inbox-suppress', 'inbox', null, `${spec.intentKey}:${dupTask.reason}`);
+      return { created: false, outcome: 'suppressed', reason: dupTask.reason, item_id: null, item: null };
+    }
+    const dupPendingAgent = findPendingInboxByContent(caseId, 'agent-propose', contentKey);
+    if (dupPendingAgent) {
+      touchInbox(dupPendingAgent);
+      audit(actor, 'inbox-suppress', 'inbox', dupPendingAgent.id, `${spec.intentKey}:duplicate_pending_inbox`);
+      return publicResult(db.prepare('SELECT * FROM inbox WHERE id=?').get(dupPendingAgent.id), 'suppressed', 'duplicate_pending_inbox');
     }
 
     const sameState = db.prepare(
@@ -483,6 +529,18 @@ export function enqueueAgentProposal({ caseId, proposalId, payload, sourceRef, b
       // touchInbox 之后必须重新 SELECT 再回给调用方（与上面 L2 分支写法一致）
       // ——否则 seen_count 等字段回给调用方的是 touch 之前的陈旧快照。
       return publicResult(db.prepare('SELECT * FROM inbox WHERE id=?').get(existing.id), 'coalesced', existing.status);
+    }
+
+    const dupTask = findDuplicateTaskState(caseId, contentKey, currentCase);
+    if (dupTask) {
+      audit(actor, 'agent-proposal-suppress', 'inbox', null, `${intentKey}:${dupTask.reason}`);
+      return { created: false, outcome: 'suppressed', reason: dupTask.reason, item_id: null, item: null };
+    }
+    const dupPendingLlm = findPendingInboxByContent(caseId, 'llm-suggest', contentKey);
+    if (dupPendingLlm) {
+      touchInbox(dupPendingLlm);
+      audit(actor, 'agent-proposal-suppress', 'inbox', dupPendingLlm.id, `${intentKey}:duplicate_pending_inbox`);
+      return publicResult(db.prepare('SELECT * FROM inbox WHERE id=?').get(dupPendingLlm.id), 'suppressed', 'duplicate_pending_inbox');
     }
 
     const info = db.prepare(
