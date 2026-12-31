@@ -64,7 +64,7 @@ export async function extractPdfText(buffer) {
   } catch {
     return extractPdfTextFallback(buffer).normalize('NFKC').trim();
   } finally {
-    try { await pdf?.destroy?.(); } catch { /* PDF.js cleanup is best effort */ }
+    try { if (typeof pdf?.destroy === 'function') await pdf.destroy(); else await pdf?.cleanup?.(); } catch { /* PDF.js cleanup is best effort */ }
   }
 }
 
