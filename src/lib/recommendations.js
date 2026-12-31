@@ -137,9 +137,14 @@ function markerFor(caseId, recommendation = {}) {
   }
 
   const intentKey = `v1:${intent}${subjectId === null ? '' : `:${subjectId}`}`;
+  const subjectEntity = intent === 'fee.collect' ? 'fee' : intent === 'task.follow_up' ? 'task' : '';
   return {
     intent,
     intentKey,
+    caseStage: currentCase.stage || '',
+    caseStatus: currentCase.status,
+    subjectEntity,
+    subjectEntityId: subjectId,
     // 完整状态只在内存中参与 hash；持久化层只保存不可逆的组件摘要。
     stateMarker: Object.fromEntries(
       Object.entries(state).map(([key, value]) => [key, stateSummary(value)])
@@ -184,6 +189,39 @@ function touchInbox(row) {
   ).run(row.id);
 }
 
+// 统一去重闸门（Phase 2）：对照正式待办表（未结 / 本阶段已完成），避免 llm-suggest
+// 和 agent-propose 再次推荐已经在办或刚做完的同一事项。
+function findDuplicateTaskState(caseId, contentKey, currentCase) {
+  if (!contentKey) return null;
+  const openTasks = db.prepare("SELECT id, title FROM tasks WHERE case_id = ? AND status = 'open'").all(caseId);
+  const openMatch = openTasks.find((row) => recommendationContentKey(row.title) === contentKey);
+  if (openMatch) return { reason: 'already_open_task', task: openMatch };
+
+  const doneTasks = db.prepare(
+    "SELECT id, title, stage, done_at FROM tasks WHERE case_id = ? AND status = 'done' ORDER BY id DESC LIMIT 50"
+  ).all(caseId);
+  const stageEnteredAt = currentCase?.stage_entered_at || '';
+  const currentStage = currentCase?.stage || '';
+  const doneMatch = doneTasks.find((row) => {
+    if (recommendationContentKey(row.title) !== contentKey) return false;
+    if (currentStage && row.stage && row.stage === currentStage) return true;
+    const doneDate = String(row.done_at || '').slice(0, 10);
+    return Boolean(stageEnteredAt && doneDate && doneDate >= stageEnteredAt);
+  });
+  if (doneMatch) return { reason: 'already_done_task', task: doneMatch };
+  return null;
+}
+
+function findPendingInboxByContent(caseId, otherSource, contentKey) {
+  if (!contentKey) return null;
+  return db.prepare(
+    `SELECT * FROM inbox
+      WHERE case_id = ? AND kind = 'task' AND source = ?
+        AND status IN ('pending', 'snoozed') AND content_key = ?
+      ORDER BY id DESC LIMIT 1`
+  ).get(caseId, otherSource, contentKey) || null;
+}
+
 function publicResult(row, outcome, reason = '') {
   return {
     created: false,
@@ -217,6 +255,9 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
 
   return withImmediateTransaction(() => {
     releaseDueSnoozes();
+    if (spec.caseStatus !== 'active') {
+      return { created: false, outcome: 'suppressed', reason: 'case_inactive', item_id: null, item: null };
+    }
     const scope = ['llm-suggest', 'task', caseId, spec.intentKey];
     const active = db.prepare(
       `SELECT * FROM inbox
@@ -232,15 +273,16 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
       }
 
       // pending/snoozed 期间案件已变化：保留同一张卡，但刷新建议和非敏感状态摘要。
-      // 若案件状态回到了已有历史裁决，则收起旧卡并沿用那次裁决，避免唯一键冲突。
+      // 若案件状态回到了已有历史人工裁决，则收起旧卡并沿用那次裁决，避免唯一键冲突。
       const remembered = db.prepare(
         `SELECT * FROM inbox
           WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=? AND id<>?
+            AND closed_by<>'system'
           ORDER BY id DESC LIMIT 1`
       ).get(...scope, spec.stateFingerprint, active.id);
       if (remembered) {
         db.prepare(
-          `UPDATE inbox SET status='declined',decision_reason='系统收起：当前状态已有历史裁决',
+          `UPDATE inbox SET status='declined',closed_by='system',decision_reason='系统收起：当前状态已有历史裁决',
              snooze_until='',decided_at=datetime('now','+8 hours'),last_seen_at=datetime('now','+8 hours')
            WHERE id=? AND status IN ('pending','snoozed')`
         ).run(active.id);
@@ -252,15 +294,49 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
           remembered.status === 'declined' ? 'declined_same_state' : 'decided_same_state'
         );
       }
+      // 案件回退到曾被系统收起的旧指纹：不能把 active 的 state_fingerprint 直接改过去（会撞唯一索引），
+      // 而是收起 active 并复开那条系统收起的原行。
+      const collidingSystemClosed = db.prepare(
+        `SELECT * FROM inbox
+          WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=? AND id<>?
+            AND status='declined' AND closed_by='system'
+          ORDER BY id DESC LIMIT 1`
+      ).get(...scope, spec.stateFingerprint, active.id);
+      if (collidingSystemClosed) {
+        const summary = active.state_fingerprint
+          ? changeSummary(active.state_marker, spec.stateMarker)
+          : '已按当前案件状态刷新建议';
+        db.prepare(
+          `UPDATE inbox SET status='declined',closed_by='system',decision_reason='系统收起：案件状态回到既有建议快照',
+             snooze_until='',decided_at=datetime('now','+8 hours'),last_seen_at=datetime('now','+8 hours')
+           WHERE id=? AND status IN ('pending','snoozed')`
+        ).run(active.id);
+        db.prepare(
+          `UPDATE inbox
+              SET status='pending',closed_by='',decision_reason='',snooze_until='',decided_at='',
+                  payload=?,source_ref=?,stage=?,subject_entity=?,subject_entity_id=?,
+                  content_key=?,state_marker=?,change_summary=?,seen_count=seen_count+1,
+                  last_seen_at=datetime('now','+8 hours')
+            WHERE id=?`
+        ).run(
+          JSON.stringify(cleanPayload), sourceRef, spec.caseStage, spec.subjectEntity, spec.subjectEntityId,
+          contentKey, JSON.stringify(spec.stateMarker), summary, collidingSystemClosed.id
+        );
+        const reopened = db.prepare('SELECT * FROM inbox WHERE id=?').get(collidingSystemClosed.id);
+        audit(actor, 'inbox-refresh', 'inbox', reopened.id, `${spec.intentKey}:reopen_colliding_system_closed`);
+        return publicResult(reopened, 'refreshed_after_state_change', 'pending');
+      }
       const summary = active.state_fingerprint
         ? changeSummary(active.state_marker, spec.stateMarker)
         : '已按当前案件状态刷新建议';
       db.prepare(
-        `UPDATE inbox SET payload=?,source_ref=?,content_key=?,state_fingerprint=?,state_marker=?,
+        `UPDATE inbox SET payload=?,source_ref=?,stage=?,subject_entity=?,subject_entity_id=?,
+           content_key=?,state_fingerprint=?,state_marker=?,
            change_summary=?,seen_count=seen_count+1,last_seen_at=datetime('now','+8 hours')
          WHERE id=? AND status IN ('pending','snoozed')`
       ).run(
-        JSON.stringify(cleanPayload), sourceRef, contentKey, spec.stateFingerprint,
+        JSON.stringify(cleanPayload), sourceRef, spec.caseStage, spec.subjectEntity, spec.subjectEntityId,
+        contentKey, spec.stateFingerprint,
         JSON.stringify(spec.stateMarker), summary, active.id
       );
       const refreshed = db.prepare('SELECT * FROM inbox WHERE id=?').get(active.id);
@@ -298,9 +374,23 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
       }
     }
 
+    const currentCase = caseRow.get(caseId);
+    const dupTask = findDuplicateTaskState(caseId, contentKey, currentCase);
+    if (dupTask) {
+      audit(actor, 'inbox-suppress', 'inbox', null, `${spec.intentKey}:${dupTask.reason}`);
+      return { created: false, outcome: 'suppressed', reason: dupTask.reason, item_id: null, item: null };
+    }
+    const dupPendingAgent = findPendingInboxByContent(caseId, 'agent-propose', contentKey);
+    if (dupPendingAgent) {
+      touchInbox(dupPendingAgent);
+      audit(actor, 'inbox-suppress', 'inbox', dupPendingAgent.id, `${spec.intentKey}:duplicate_pending_inbox`);
+      return publicResult(db.prepare('SELECT * FROM inbox WHERE id=?').get(dupPendingAgent.id), 'suppressed', 'duplicate_pending_inbox');
+    }
+
     const sameState = db.prepare(
       `SELECT * FROM inbox
         WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=?
+          AND closed_by<>'system'
         ORDER BY id DESC LIMIT 1`
     ).get(...scope, spec.stateFingerprint);
     if (sameState) {
@@ -308,6 +398,29 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
       const reason = sameState.status === 'declined' ? 'declined_same_state' : 'decided_same_state';
       audit(actor, 'inbox-suppress', 'inbox', sameState.id, `${spec.intentKey}:${reason}`);
       return publicResult(sameState, 'suppressed', reason);
+    }
+
+    // 系统自动收起不代表用户负反馈；若同指纹行曾被系统收起，复开原行避免撞唯一键。
+    const systemClosed = db.prepare(
+      `SELECT * FROM inbox
+        WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=?
+          AND status='declined' AND closed_by='system'
+        ORDER BY id DESC LIMIT 1`
+    ).get(...scope, spec.stateFingerprint);
+    if (systemClosed) {
+      db.prepare(
+        `UPDATE inbox
+            SET status='pending',closed_by='',decision_reason='',snooze_until='',decided_at='',
+                payload=?,source_ref=?,stage=?,subject_entity=?,subject_entity_id=?,content_key=?,
+                state_marker=?,seen_count=seen_count+1,last_seen_at=datetime('now','+8 hours')
+          WHERE id=?`
+      ).run(
+        JSON.stringify(cleanPayload), sourceRef, spec.caseStage, spec.subjectEntity, spec.subjectEntityId,
+        contentKey, JSON.stringify(spec.stateMarker), systemClosed.id
+      );
+      const reopened = db.prepare('SELECT * FROM inbox WHERE id=?').get(systemClosed.id);
+      audit(actor, 'inbox-reopen', 'inbox', reopened.id, `${spec.intentKey}:system_closed_reopen`);
+      return { created: true, outcome: 'reproposed_after_state_change', reason: '', item_id: reopened.id, item: reopened };
     }
 
     // 旧版无可靠 intent/state：独立的 suppression 既不伪造历史指纹，也长期保留负反馈。
@@ -335,11 +448,13 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
     const summary = previous ? changeSummary(previous.state_marker, spec.stateMarker) : '';
     const info = db.prepare(
       `INSERT INTO inbox
-        (kind,payload,source,source_ref,case_id,intent_key,content_key,state_fingerprint,state_marker,
+        (kind,payload,source,source_ref,case_id,stage,subject_entity,subject_entity_id,
+         intent_key,content_key,state_fingerprint,state_marker,
          last_seen_at,supersedes_inbox_id,change_summary)
-       VALUES ('task',?,'llm-suggest',?,?,?,?,?,?,datetime('now','+8 hours'),?,?)`
+       VALUES ('task',?,'llm-suggest',?,?,?,?,?,?,?,?,?,datetime('now','+8 hours'),?,?)`
     ).run(
-      JSON.stringify(cleanPayload), sourceRef, caseId, spec.intentKey, contentKey,
+      JSON.stringify(cleanPayload), sourceRef, caseId, spec.caseStage, spec.subjectEntity, spec.subjectEntityId,
+      spec.intentKey, contentKey,
       spec.stateFingerprint, JSON.stringify(spec.stateMarker), previous?.id || null, summary
     );
     const row = db.prepare('SELECT * FROM inbox WHERE id=?').get(info.lastInsertRowid);
@@ -432,6 +547,9 @@ export function enqueueAgentProposal({ caseId, proposalId, payload, sourceRef, b
 
   return withImmediateTransaction(() => {
     releaseDueSnoozes();
+    if (currentCase.status !== 'active') {
+      return { created: false, outcome: 'suppressed', reason: 'case_inactive', item_id: null, item: null };
+    }
     const existing = db.prepare(
       `SELECT * FROM inbox
         WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=?
@@ -445,11 +563,23 @@ export function enqueueAgentProposal({ caseId, proposalId, payload, sourceRef, b
       return publicResult(db.prepare('SELECT * FROM inbox WHERE id=?').get(existing.id), 'coalesced', existing.status);
     }
 
+    const dupTask = findDuplicateTaskState(caseId, contentKey, currentCase);
+    if (dupTask) {
+      audit(actor, 'agent-proposal-suppress', 'inbox', null, `${intentKey}:${dupTask.reason}`);
+      return { created: false, outcome: 'suppressed', reason: dupTask.reason, item_id: null, item: null };
+    }
+    const dupPendingLlm = findPendingInboxByContent(caseId, 'llm-suggest', contentKey);
+    if (dupPendingLlm) {
+      touchInbox(dupPendingLlm);
+      audit(actor, 'agent-proposal-suppress', 'inbox', dupPendingLlm.id, `${intentKey}:duplicate_pending_inbox`);
+      return publicResult(db.prepare('SELECT * FROM inbox WHERE id=?').get(dupPendingLlm.id), 'suppressed', 'duplicate_pending_inbox');
+    }
+
     const info = db.prepare(
       `INSERT INTO inbox
-        (kind,payload,source,source_ref,case_id,intent_key,content_key,state_fingerprint,last_seen_at)
-       VALUES ('task',?,'agent-propose',?,?,?,?,?,datetime('now','+8 hours'))`
-    ).run(JSON.stringify(cleanPayload), sourceRefText, caseId, intentKey, contentKey, propId);
+        (kind,payload,source,source_ref,case_id,stage,intent_key,content_key,state_fingerprint,last_seen_at)
+       VALUES ('task',?,'agent-propose',?,?,?,?,?,?,datetime('now','+8 hours'))`
+    ).run(JSON.stringify(cleanPayload), sourceRefText, caseId, currentCase.stage || '', intentKey, contentKey, propId);
     const row = db.prepare('SELECT * FROM inbox WHERE id=?').get(info.lastInsertRowid);
     audit(actor, 'create', 'inbox', row.id, `agent-propose:${propId}`);
     return { created: true, outcome: 'created', reason: '', item_id: row.id, item: row };

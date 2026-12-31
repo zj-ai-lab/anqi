@@ -26,7 +26,7 @@ function deliveryView(database, row) {
 }
 function error(res, status, code, message) { return res.status(status).json({ code, error: message }); }
 
-export function createRemindersRouter(worker, database = defaultDb) {
+export function createRemindersRouter(worker, database = defaultDb, linkageEvents = null) {
   const r = Router();
   r.get('/reminders', (req, res) => {
     const caseId = req.query.case_id === undefined ? null : Number(req.query.case_id);
@@ -110,8 +110,15 @@ export function createRemindersRouter(worker, database = defaultDb) {
     database.prepare("SELECT d.*, r.title, r.body, r.case_id, r.fire_at, c.name AS case_name FROM reminder_deliveries d JOIN reminders r ON r.id=d.reminder_id LEFT JOIN cases c ON c.id=r.case_id WHERE d.channel='inapp' AND d.status='queued' AND d.attempted_at>=? ORDER BY d.id").all(cutoff).forEach(send);
     const listener = (row) => send(row);
     worker.events.on('queued', listener);
+    const linkageListener = (payload) => res.write(`event: linkage\ndata: ${JSON.stringify(payload)}\n\n`);
+    if (linkageEvents) linkageEvents.on('updated', linkageListener);
     const heartbeat = setInterval(() => res.write(': ping\n\n'), 15_000); heartbeat.unref?.();
-    req.on('close', () => { clearInterval(heartbeat); worker.events.off('queued', listener); res.end(); });
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      worker.events.off('queued', listener);
+      if (linkageEvents) linkageEvents.off('updated', linkageListener);
+      res.end();
+    });
   });
 
   r.post('/notifications/:deliveryId/ack', (req, res) => {

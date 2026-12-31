@@ -1,6 +1,7 @@
 import { Router } from 'express';
-import { db, audit } from '../db.js';
+import { db, audit, withChangeContext } from '../db.js';
 import { buildDigest } from '../lib/digest.js';
+import { buildCaseSnapshot } from '../lib/case-snapshot.js';
 import { enqueueLlmSuggestion, enqueueAgentProposal, releaseDueSnoozes } from '../lib/recommendations.js';
 import {
   caseIdForSession, isGlobalSession, offerSessionCases, grantSessionCase,
@@ -9,7 +10,9 @@ import {
 import { matchCaseByHints } from '../lib/case-match.js';
 import { todayCN, weekdayCN } from '../lib/dates.js';
 import { upsertContactRecord } from './contacts.js';
-import { createDeadlineRecord, createEventRecord, createTaskRecord, createWorklogRecord } from './records.js';
+import {
+  createDeadlineRecord, createEventRecord, createTaskRecord, createWorklogRecord, updateTaskRecord,
+} from './records.js';
 import { createFactRecord } from './legalrag.js';
 
 // 受信任自动化专用面。公网反向代理必须把 /internal/* 硬 404。
@@ -29,27 +32,7 @@ r.get('/cases', (req, res) => {
 // 悄悄跑偏。当前单用户自托管策略允许绑定案的 agent 读写联系人；case_id 仍只
 // 来自 session registry，绝不因开放 contacts 而放宽跨案边界。
 function buildCaseView(c) {
-  return {
-    case: c,
-    contacts: db.prepare('SELECT * FROM contacts WHERE case_id = ? ORDER BY id').all(c.id),
-    facts: db.prepare(
-      "SELECT * FROM facts WHERE case_id=? ORDER BY COALESCE(NULLIF(occurred_on,''),'9999-12-31') DESC,id DESC"
-    ).all(c.id),
-    events: db.prepare('SELECT * FROM events WHERE case_id = ? ORDER BY occurred_on DESC').all(c.id),
-    deadlines: db.prepare('SELECT * FROM deadlines WHERE case_id = ? ORDER BY due_on').all(c.id),
-    tasks: db.prepare("SELECT *, origin AS created_by FROM tasks WHERE case_id = ? AND status = 'open'").all(c.id),
-    tasks_recent_closed: db.prepare(
-      "SELECT *, origin AS created_by FROM tasks WHERE case_id=? AND status IN ('done','dropped') ORDER BY id DESC LIMIT 20"
-    ).all(c.id),
-    worklog_recent: db.prepare('SELECT * FROM worklog WHERE case_id = ? ORDER BY worked_on DESC LIMIT 10').all(c.id),
-    recommendations_recent: db.prepare(
-      `SELECT id,intent_key,payload,status,decision_reason,change_summary,seen_count,created_at,decided_at
-         FROM inbox WHERE case_id=? AND source='llm-suggest'
-        ORDER BY id DESC LIMIT 20`
-    ).all(c.id).map((row) => {
-      try { return { ...row, payload: JSON.parse(row.payload) }; } catch { return row; }
-    }),
-  };
+  return buildCaseSnapshot(c);
 }
 
 // header 优先、query 兜底：DSH 插件用 header 传（不落 URL/访问日志的 query
@@ -78,20 +61,125 @@ function directWriteError(res, error) {
   });
 }
 
+function parseInboxTitle(raw) {
+  try {
+    const parsed = JSON.parse(raw || '{}');
+    return String(parsed?.title || parsed?.name || parsed?.content || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 function runAgentDirectWrite({ kind, caseId, payload, actor, sessionId }) {
   let item;
   let created = true;
+  let outcome;
   let derived;
+  let stageSuggestion;
+  let dismissedInbox;
+  let previousStatus;
+  let completionWorklogId = null;
   if (kind === 'contact') {
     const result = upsertContactRecord({ caseId, payload, actor, createdBy: 'ai' });
     item = result.row;
     created = result.created;
   } else if (kind === 'task') {
     item = createTaskRecord({ caseId, payload, actor, origin: 'llm' });
+  } else if (kind === 'task_update') {
+    const taskId = Number(payload?.id);
+    if (!Number.isInteger(taskId) || taskId <= 0) {
+      const error = new Error('task_update 必须提供正整数 id');
+      error.status = 400;
+      error.code = 'task_id_invalid';
+      throw error;
+    }
+    const result = updateTaskRecord({
+      caseId,
+      taskId,
+      payload,
+      actor,
+      worklogCreatedBy: 'ai',
+      allowCrossCase: false,
+      settledBy: 'ai',
+      settledReason: 'AI 助理核销',
+    });
+    item = result.task;
+    created = false;
+    outcome = 'updated';
+    previousStatus = result.previous_status;
+    completionWorklogId = result.completion_worklog?.id ?? null;
+    dismissedInbox = result.dismissed_inbox;
+  } else if (kind === 'inbox_dismiss') {
+    if (caseId === null) {
+      const error = new Error('inbox_dismiss 必须指定已授予案件');
+      error.status = 400;
+      error.code = 'case_id_required';
+      throw error;
+    }
+    const inboxId = Number(payload?.id);
+    if (!Number.isInteger(inboxId) || inboxId <= 0) {
+      const error = new Error('inbox_dismiss 必须提供正整数 id');
+      error.status = 400;
+      error.code = 'inbox_id_invalid';
+      throw error;
+    }
+    const rawReason = typeof payload?.reason === 'string' ? payload.reason.trim() : '';
+    if (!rawReason) {
+      const error = new Error('inbox_dismiss 必须提供 reason');
+      error.status = 400;
+      error.code = 'reason_required';
+      throw error;
+    }
+    const reason = (rawReason.startsWith('AI 助理收起：') ? rawReason : `AI 助理收起：${rawReason}`).slice(0, 200);
+    const existing = db.prepare('SELECT * FROM inbox WHERE id = ? AND case_id = ?').get(inboxId, caseId);
+    if (!existing) {
+      const error = new Error('收件不存在或不属于该案件');
+      error.status = 404;
+      error.code = 'inbox_not_found';
+      throw error;
+    }
+    if (!['pending', 'snoozed'].includes(existing.status)) {
+      const error = new Error('该收件已裁决');
+      error.status = 409;
+      error.code = 'inbox_decided';
+      throw error;
+    }
+    const updated = withChangeContext({ actor }, () => {
+      const info = db.prepare(
+        `UPDATE inbox
+            SET status = 'declined',
+                closed_by = 'system',
+                snooze_until = '',
+                decision_reason = ?,
+                decided_at = datetime('now','+8 hours'),
+                last_seen_at = datetime('now','+8 hours')
+          WHERE id = ? AND case_id = ? AND status IN ('pending', 'snoozed')`
+      ).run(reason, inboxId, caseId);
+      if (info.changes !== 1) {
+        const error = new Error('该收件已裁决');
+        error.status = 409;
+        error.code = 'inbox_decided';
+        throw error;
+      }
+      audit(actor, 'agent-inbox-dismiss', 'inbox', inboxId, reason);
+      return db.prepare('SELECT * FROM inbox WHERE id = ?').get(inboxId);
+    });
+    item = {
+      id: updated.id,
+      title: parseInboxTitle(updated.payload),
+      source: updated.source,
+      status: updated.status,
+      closed_by: updated.closed_by,
+      decision_reason: updated.decision_reason,
+    };
+    created = false;
+    outcome = 'dismissed';
   } else if (kind === 'event') {
     const result = createEventRecord({ caseId, payload, actor, createdBy: 'llm' });
     item = result.row;
     derived = result.derived;
+    stageSuggestion = result.stage_suggestion || undefined;
+    dismissedInbox = result.dismissed_inbox;
   } else if (kind === 'fact') {
     item = createFactRecord({ caseId, payload, actor, createdBy: 'ai' });
   } else if (kind === 'deadline') {
@@ -105,16 +193,20 @@ function runAgentDirectWrite({ kind, caseId, payload, actor, sessionId }) {
   } else if (kind === 'worklog') {
     item = createWorklogRecord({ caseId, payload, actor, createdBy: 'ai' });
   } else {
-    const error = new Error('agent 直写 kind 须为 contact/task/event/fact/deadline/worklog');
+    const error = new Error('agent 直写 kind 须为 contact/task/task_update/event/fact/deadline/worklog/inbox_dismiss');
     error.code = 'agent_direct_kind_invalid';
     throw error;
   }
   audit(actor, 'agent-direct', kind, item.id, `session=${String(sessionId).slice(0, 200)}`);
   const caseRow = caseId ? db.prepare('SELECT id,name FROM cases WHERE id=?').get(caseId) : null;
   return {
-    created, outcome: created ? 'created' : 'updated', kind, item,
+    created, outcome: outcome || (created ? 'created' : 'updated'), kind, item,
     case_id: caseRow?.id ?? null, case_name: caseRow?.name ?? '',
+    ...(previousStatus === undefined ? {} : { previous_status: previousStatus }),
+    ...(completionWorklogId === null ? {} : { completion_worklog_id: completionWorklogId }),
     ...(derived ? { derived } : {}),
+    ...(stageSuggestion ? { stage_suggestion: stageSuggestion } : {}),
+    ...(dismissedInbox?.length ? { dismissed_inbox: dismissedInbox } : {}),
   };
 }
 
@@ -261,7 +353,7 @@ r.post('/agent-proposals', (req, res) => {
     let caseId;
     if (isGlobalSession(sessionId)) {
       const kind = String(b.kind || '');
-      const requiresCase = ['contact', 'event', 'fact', 'deadline'].includes(kind);
+      const requiresCase = ['contact', 'event', 'fact', 'deadline', 'inbox_dismiss'].includes(kind);
       try { caseId = globalSessionCaseId(sessionId, b.case_id ?? b.payload.case_id, { required: requiresCase }); }
       catch (error) { return directWriteError(res, error); }
       if (caseId !== null && !db.prepare("SELECT id FROM cases WHERE id=? AND status='active'").get(caseId)) {

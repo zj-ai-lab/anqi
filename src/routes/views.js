@@ -9,6 +9,7 @@ import { eventTypes, stageTemplates, procedures, stageLabels, lawTexts } from '.
 import { deriveForEvent, rulesSummary } from '../lib/engine.js';
 import { llmReady } from '../lib/llm.js';
 import { releaseDueSnoozes } from '../lib/recommendations.js';
+import { onEventCreated } from '../lib/case-linkage.js';
 import { agentKeyStatus, agentReady } from '../agent/config.js';
 import { ownFeePredicate } from '../lib/fee-accounting.js';
 import { criminalFields } from '../lib/case-fields.js';
@@ -44,7 +45,10 @@ r.get('/counts', (req, res) => {
   const keyStatus = agentKeyStatus();
   res.json({
     version: VERSION,
-    inbox_pending: db.prepare("SELECT COUNT(*) c FROM inbox WHERE status = 'pending'").get().c,
+    inbox_pending: db.prepare(
+      `SELECT COUNT(*) c FROM inbox i LEFT JOIN cases c ON c.id = i.case_id
+        WHERE i.status = 'pending' AND (i.case_id IS NULL OR c.status = 'active')`
+    ).get().c,
     active_cases: db.prepare("SELECT COUNT(*) c FROM cases WHERE status = 'active'").get().c,
     // 快录条搭这趟顺风车做特性探测：没配 key 就不渲染「整理」按钮，
     // 免得页面上摆一个点了必失败的控件（零额外请求——nav.js 本来就要拉 counts）
@@ -255,10 +259,11 @@ r.get('/calendar', (req, res) => {
 r.get('/inbox', (req, res) => {
   releaseDueSnoozes();
   const status = req.query.status || 'pending';
+  const activeFilter = status === 'pending' ? "AND (i.case_id IS NULL OR c.status = 'active')" : '';
   res.json(
     db.prepare(
       `SELECT i.*, c.name AS case_name FROM inbox i LEFT JOIN cases c ON c.id = i.case_id
-       WHERE i.status = ? ORDER BY i.created_at DESC`
+       WHERE i.status = ? ${activeFilter} ORDER BY i.created_at DESC`
     ).all(status)
   );
 });
@@ -311,7 +316,9 @@ r.post('/inbox/:id/accept', (req, res) => {
           ).run(caseId, type, payload.occurred_on, payload.service_method || '', payload.instrument || '', payload.note || '');
           const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(info.lastInsertRowid);
           const cs = db.prepare('SELECT * FROM cases WHERE id = ?').get(caseId);
-          result = { entity: 'event', id: info.lastInsertRowid, linked_existing: false, derived: deriveForEvent(ev, cs, req.actor) };
+          const derived = deriveForEvent(ev, cs, req.actor);
+          const linkage = onEventCreated({ event: ev, caseRow: cs, derived, actor: req.actor });
+          result = { entity: 'event', id: info.lastInsertRowid, linked_existing: false, derived, linkage };
         }
       } else if (row.kind === 'deadline') {
         // 仅兼容 migration 011 前已经存在的历史收件；/internal 已禁止新建 deadline。
@@ -347,11 +354,25 @@ r.post('/inbox/:id/accept', (req, res) => {
         if (existing) {
           result = { entity: 'task', id: existing.id, linked_existing: true };
         } else {
+          const caseRow = caseId ? db.prepare('SELECT id, stage FROM cases WHERE id=?').get(caseId) : null;
+          const stage = payload.stage || row.stage || (caseRow?.stage || '');
+          const note = payload.note || (payload.basis ? `推荐依据：${payload.basis}` : '');
+          let feeItemId = null;
+          if (row.subject_entity === 'fee' && row.subject_entity_id && caseId) {
+            const fee = db.prepare('SELECT id FROM fee_items WHERE id=? AND case_id=?').get(row.subject_entity_id, caseId);
+            if (fee) feeItemId = fee.id;
+          }
+          let deadlineId = null;
+          const rawDeadlineId = payload.deadline_id || (row.subject_entity === 'deadline' ? row.subject_entity_id : null);
+          if (rawDeadlineId && caseId) {
+            const deadline = db.prepare('SELECT id FROM deadlines WHERE id=? AND case_id=?').get(rawDeadlineId, caseId);
+            if (deadline) deadlineId = deadline.id;
+          }
           const info = db.prepare(
-            `INSERT INTO tasks (case_id, title, plan_date, due_on, due_time, priority, origin, note)
-             VALUES (?, ?, ?, ?, ?, ?, 'llm', ?)`
-          ).run(caseId || null, title, planDate, dueOn, dueTime,
-            ['high', 'normal', 'low'].includes(payload.priority) ? payload.priority : 'normal', payload.note || '');
+            `INSERT INTO tasks (case_id, title, plan_date, due_on, due_time, deadline_id, fee_item_id, source_inbox_id, stage, priority, origin, note)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'llm', ?)`
+          ).run(caseId || null, title, planDate, dueOn, dueTime, deadlineId, feeItemId, row.id, stage,
+            ['high', 'normal', 'low'].includes(payload.priority) ? payload.priority : 'normal', note);
           result = { entity: 'task', id: info.lastInsertRowid, linked_existing: false };
         }
       } else {
@@ -387,7 +408,7 @@ r.post('/inbox/:id/decline', (req, res) => {
   try {
     withImmediateTransaction(() => {
       const info = db.prepare(
-        `UPDATE inbox SET status='declined',snooze_until='',decision_reason=?,decided_at=datetime('now','+8 hours')
+        `UPDATE inbox SET status='declined',closed_by='user',snooze_until='',decision_reason=?,decided_at=datetime('now','+8 hours')
           WHERE id=? AND status='pending'`
       ).run(reason, row.id);
       if (info.changes !== 1) {
@@ -427,6 +448,34 @@ r.post('/inbox/:id/snooze', (req, res) => {
     res.json({ ok: true });
   } catch (error) {
     res.status(error.code === 'inbox_decided' ? 409 : 400).json({ error: error.message });
+  }
+});
+
+// 恢复系统或 AI 助理自动收起的建议（人工弃置的建议不可经此入口复开）
+r.post('/inbox/:id/reopen', (req, res) => {
+  const row = db.prepare('SELECT * FROM inbox WHERE id = ?').get(req.params.id);
+  if (!row) return res.status(404).json({ error: '收件不存在' });
+  if (row.status !== 'declined' || row.closed_by !== 'system') {
+    return res.status(409).json({ error: '只能恢复系统或 AI 自动收起的建议', code: 'inbox_not_reopenable' });
+  }
+  try {
+    const item = withImmediateTransaction(() => {
+      const info = db.prepare(
+        `UPDATE inbox
+            SET status='pending', closed_by='', decision_reason='', decided_at='', snooze_until=''
+          WHERE id=? AND status='declined' AND closed_by='system'`
+      ).run(row.id);
+      if (info.changes !== 1) {
+        const error = new Error('只能恢复系统或 AI 自动收起的建议');
+        error.code = 'inbox_not_reopenable';
+        throw error;
+      }
+      audit(req.actor, 'inbox-reopen', 'inbox', row.id, row.source);
+      return db.prepare('SELECT * FROM inbox WHERE id = ?').get(row.id);
+    });
+    res.json({ ok: true, item });
+  } catch (error) {
+    res.status(error.code === 'inbox_not_reopenable' ? 409 : 400).json({ error: error.message, code: error.code });
   }
 });
 

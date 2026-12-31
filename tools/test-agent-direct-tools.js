@@ -34,7 +34,27 @@ globalThis.fetch = async (url, options = {}) => {
       case: { id: 1, name: '绑定案', client: '不应透传的案件字段' },
       contacts: [{ id: 2, role: '法官助理', name: '王助理', phone: '13800138000', created_by: 'ai', hidden: 'drop' }],
       facts: [{ id: 3, content: '已通知补证', created_by: 'ai', hidden: 'drop' }],
-      events: [], deadlines: [], tasks: [], tasks_recent_closed: [], worklog_recent: [], recommendations_recent: [],
+      events: [], deadlines: [], tasks: [], tasks_recent_closed: [], worklog_recent: [],
+      worklog_older_summary: {
+        total_count: 35, omitted_count: 5, earliest_on: '2026-01-01', latest_omitted_on: '2026-02-01',
+        milestones: [{ id: 9, worked_on: '2026-01-10', content: '阶段变更：立案准备 → 已立案', secret: 'drop' }],
+      },
+      recommendations_recent: [{
+        id: 11, source: 'agent-propose', stage: '已立案', intent_key: 'v1:agent-proposal',
+        subject_entity: '', subject_entity_id: null, status: 'declined', closed_by: 'system',
+        decision_reason: 'AI 助理收起：已完成', payload: { title: '核对', basis: '依据', extra: 'drop' },
+        hidden: 'drop',
+      }],
+      pending_inbox: [{
+        id: 12, kind: 'task', source: 'llm-suggest', stage: '已立案', intent_key: 'v1:case.next_action',
+        status: 'pending', seen_count: 2, payload: { title: '跟进缴费', priority: 'high', basis: '立案后', extra: 'drop' },
+        hidden: 'drop',
+      }],
+      case_progress: {
+        procedure: '一审', stage: '已立案', stages: ['立案准备', '已立案'], stage_index: 1, next_stage: '',
+        open_tasks_count: 1, stale_stage_tasks_count: 0, pending_inbox_count: 1,
+        pending_deadlines_count: 0, unpaid_fees_count: 1, unpaid_fees_amount: 99999,
+      },
     }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
   return new Response(JSON.stringify({
@@ -60,9 +80,15 @@ try {
     'anqi_event_add',
     'anqi_fact_add',
     'anqi_deadline_add',
+    'anqi_task_update',
+    'anqi_inbox_dismiss',
   ]);
 
-  const directNames = ['anqi_worklog_add', 'anqi_contact_upsert', 'anqi_task_add', 'anqi_event_add', 'anqi_fact_add', 'anqi_deadline_add'];
+  const directNames = [
+    'anqi_worklog_add', 'anqi_contact_upsert', 'anqi_task_add',
+    'anqi_event_add', 'anqi_fact_add', 'anqi_deadline_add',
+    'anqi_task_update', 'anqi_inbox_dismiss',
+  ];
   for (const name of directNames) {
     const description = byName.get(name)?.description || '';
     assert.match(description, /直接写入/);
@@ -86,6 +112,17 @@ try {
     created_by: 'ai',
   }]);
   assert.deepEqual(caseView.facts, [{ id: 3, content: '已通知补证', created_by: 'ai' }]);
+  assert.equal(caseView.worklog_older_summary.omitted_count, 5);
+  assert.deepEqual(caseView.worklog_older_summary.milestones, [{ id: 9, worked_on: '2026-01-10', content: '阶段变更：立案准备 → 已立案' }]);
+  assert.equal(caseView.recommendations_recent[0].source, 'agent-propose');
+  assert.equal(caseView.recommendations_recent[0].closed_by, 'system');
+  assert.equal(Object.hasOwn(caseView.recommendations_recent[0], 'hidden'), false);
+  assert.equal(Object.hasOwn(caseView.recommendations_recent[0].payload, 'extra'), false);
+  assert.equal(caseView.pending_inbox[0].stage, '已立案');
+  assert.equal(Object.hasOwn(caseView.pending_inbox[0], 'hidden'), false);
+  assert.equal(Object.hasOwn(caseView.pending_inbox[0].payload, 'extra'), false);
+  assert.equal(caseView.case_progress.unpaid_fees_count, 1);
+  assert.equal(Object.hasOwn(caseView.case_progress, 'unpaid_fees_amount'), false, 'case_progress 不得透传金额字段');
 
   await byName.get('anqi_worklog_add').execute({ content: '完成会见记录', worked_on: '2030-01-01' }, exec);
   await byName.get('anqi_contact_upsert').execute({ role: '法官助理', name: '王助理', created_by: 'manual' }, exec);
@@ -93,9 +130,12 @@ try {
   await byName.get('anqi_event_add').execute({ type: 'other', occurred_on: '2030-01-01', created_by: 'manual' }, exec);
   await byName.get('anqi_fact_add').execute({ content: '法院通知补证', created_by: 'manual' }, exec);
   await byName.get('anqi_deadline_add').execute({ name: '补证期限', due_on: '2030-01-02', review_status: 'confirmed' }, exec);
+  await byName.get('anqi_task_update').execute({ id: 42, status: 'done', skip_worklog: true }, exec);
+  await byName.get('anqi_inbox_dismiss').execute({ id: 12, reason: '已完成' }, exec);
 
   const directCalls = calls.filter((call) => call.body?.mode === 'direct');
-  assert.deepEqual(directCalls.map((call) => call.body.kind), ['worklog', 'contact', 'task', 'event', 'fact', 'deadline']);
+  assert.deepEqual(directCalls.map((call) => call.body.kind), ['worklog', 'contact', 'task', 'event', 'fact', 'deadline', 'task_update', 'inbox_dismiss']);
+  assert.equal(directCalls.find((c) => c.body.kind === 'task_update').body.payload.skip_worklog, true);
   for (const call of directCalls) {
     assert.equal(call.url.endsWith('/internal/agent-proposals'), true);
     assert.equal(call.body.session_id, process.env.ANQI_AGENT_SESSION_ID);
@@ -133,8 +173,9 @@ try {
     assert.deepEqual([...globalByName.keys()].sort(), [
       'anqi_case_resolve', 'anqi_case_select', 'anqi_case_get', 'anqi_worklog_add', 'anqi_inbox_propose',
       'anqi_contact_upsert', 'anqi_task_add', 'anqi_event_add', 'anqi_fact_add', 'anqi_deadline_add',
+      'anqi_task_update', 'anqi_inbox_dismiss',
     ].sort());
-    assert.equal(globalTools.length, 10, '工具名不得重复注册');
+    assert.equal(globalTools.length, 12, '工具名不得重复注册');
     assert.equal(globalByName.has('anqi_digest'), false, 'global scope 不得有 anqi_digest');
 
     // resolve 响应带多余字段：插件必须只透出白名单键。
@@ -175,6 +216,7 @@ try {
       anqi_fact_add: { content: '法院通知补证' },
       anqi_deadline_add: { name: '补证期限', due_on: '2030-01-02' },
       anqi_inbox_propose: { title: '核对送达' },
+      anqi_inbox_dismiss: { id: 12, reason: '已完成' },
       anqi_case_get: {},
       anqi_case_select: {},
     };
@@ -196,10 +238,14 @@ try {
       }
     }
 
-    // task / worklog：case_id 可省略（所务记录），给了就必须合法。
-    for (const toolName of ['anqi_task_add', 'anqi_worklog_add']) {
+    // task / task_update / worklog：case_id 可省略（所务记录），给了就必须合法。
+    for (const toolName of ['anqi_task_add', 'anqi_task_update', 'anqi_worklog_add']) {
       const tool = globalByName.get(toolName);
-      const args = toolName === 'anqi_task_add' ? { title: '所务待办' } : { content: '所务日志' };
+      const args = toolName === 'anqi_task_add'
+        ? { title: '所务待办' }
+        : toolName === 'anqi_task_update'
+          ? { id: 5, status: 'done' }
+          : { content: '所务日志' };
 
       let mark = calls.length;
       await tool.execute({ ...args }, gExec);

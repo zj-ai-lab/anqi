@@ -57,13 +57,27 @@ const DEADLINE_FIELDS = [
   'review_status', 'created_by',
 ];
 const TASK_FIELDS = [
-  'id', 'title', 'plan_date', 'due_on', 'due_time', 'deadline_id', 'stage',
+  'id', 'title', 'plan_date', 'due_on', 'due_time', 'deadline_id', 'source_inbox_id', 'fee_item_id', 'stage',
   'priority', 'origin', 'created_by', 'status', 'done_at', 'note',
 ];
 const WORKLOG_FIELDS = ['id', 'worked_on', 'content', 'minutes', 'artifacts', 'created_by'];
 const RECOMMENDATION_FIELDS = [
-  'id', 'intent_key', 'status', 'decision_reason', 'change_summary',
-  'seen_count', 'created_at', 'decided_at',
+  'id', 'source', 'stage', 'intent_key', 'subject_entity', 'subject_entity_id',
+  'status', 'closed_by', 'decision_reason', 'change_summary',
+  'accepted_entity', 'accepted_entity_id', 'seen_count', 'created_at', 'decided_at',
+];
+const PENDING_INBOX_FIELDS = [
+  'id', 'kind', 'source', 'stage', 'intent_key', 'subject_entity', 'subject_entity_id',
+  'status', 'snooze_until', 'seen_count', 'created_at',
+];
+const INBOX_DISMISS_FIELDS = [
+  'id', 'title', 'source', 'status', 'closed_by', 'decision_reason',
+];
+const WORKLOG_MILESTONE_FIELDS = ['id', 'worked_on', 'content'];
+const PROGRESS_FIELDS = [
+  'procedure', 'stage', 'stages', 'stage_index', 'next_stage',
+  'open_tasks_count', 'stale_stage_tasks_count', 'pending_inbox_count',
+  'pending_deadlines_count', 'unpaid_fees_count',
 ];
 const DIGEST_ROW_FIELDS = [
   'id', 'case_id', 'case_name', 'name', 'due_on', 'basis', 'calc_note',
@@ -98,7 +112,10 @@ const CASE_GET_SCHEMA = {
     tasks: OBJECT_ARRAY,
     tasks_recent_closed: OBJECT_ARRAY,
     worklog_recent: OBJECT_ARRAY,
+    worklog_older_summary: OPEN_OBJECT,
     recommendations_recent: OBJECT_ARRAY,
+    pending_inbox: OBJECT_ARRAY,
+    case_progress: OPEN_OBJECT,
   },
 };
 
@@ -167,6 +184,25 @@ function sanitizeCasePayload(value) {
       ...row,
       payload: pick(value.recommendations_recent[index]?.payload, ['title', 'priority', 'basis']),
     }));
+  const pendingInbox = pickRows(value?.pending_inbox, PENDING_INBOX_FIELDS)
+    .map((row, index) => ({
+      ...row,
+      payload: pick(value.pending_inbox[index]?.payload, ['title', 'priority', 'basis']),
+    }));
+  const olderRaw = value?.worklog_older_summary;
+  const worklogOlderSummary = olderRaw && typeof olderRaw === 'object' && !Array.isArray(olderRaw)
+    ? {
+        total_count: Number(olderRaw.total_count || 0),
+        omitted_count: Number(olderRaw.omitted_count || 0),
+        earliest_on: String(olderRaw.earliest_on || ''),
+        latest_omitted_on: String(olderRaw.latest_omitted_on || ''),
+        milestones: pickRows(olderRaw.milestones, WORKLOG_MILESTONE_FIELDS),
+      }
+    : { total_count: 0, omitted_count: 0, earliest_on: '', latest_omitted_on: '', milestones: [] };
+  const progressRaw = value?.case_progress;
+  const caseProgress = progressRaw && typeof progressRaw === 'object' && !Array.isArray(progressRaw)
+    ? pick(progressRaw, PROGRESS_FIELDS)
+    : {};
   return {
     case: pick(value?.case, CASE_FIELDS),
     contacts: pickRows(value?.contacts, CONTACT_FIELDS),
@@ -176,7 +212,10 @@ function sanitizeCasePayload(value) {
     tasks: pickRows(value?.tasks, TASK_FIELDS),
     tasks_recent_closed: pickRows(value?.tasks_recent_closed, TASK_FIELDS),
     worklog_recent: pickRows(value?.worklog_recent, WORKLOG_FIELDS),
+    worklog_older_summary: worklogOlderSummary,
     recommendations_recent: recommendations,
+    pending_inbox: pendingInbox,
+    case_progress: caseProgress,
   };
 }
 
@@ -188,7 +227,17 @@ function sanitizeDirectResult(value, fields) {
     item: pick(value?.item, fields),
     case_id: value?.case_id === null || value?.case_id === undefined ? null : Number(value.case_id),
     case_name: value?.case_name === undefined ? '' : String(value.case_name),
+    ...(value?.previous_status === undefined ? {} : { previous_status: String(value.previous_status) }),
+    ...(value?.completion_worklog_id === undefined || value?.completion_worklog_id === null
+      ? {}
+      : { completion_worklog_id: Number(value.completion_worklog_id) }),
     ...(value?.derived && typeof value.derived === 'object' ? { derived: value.derived } : {}),
+    ...(value?.stage_suggestion && typeof value.stage_suggestion === 'object'
+      ? { stage_suggestion: value.stage_suggestion }
+      : {}),
+    ...(Array.isArray(value?.dismissed_inbox) && value.dismissed_inbox.length
+      ? { dismissed_inbox: value.dismissed_inbox }
+      : {}),
   };
 }
 
@@ -197,6 +246,7 @@ function directPayload(args, fields, limits = {}) {
   for (const field of fields) {
     if (args?.[field] === undefined || args?.[field] === null) continue;
     if (field === 'id' || field === 'deadline_id') out[field] = Number(args[field]);
+    else if (field === 'skip_worklog') out[field] = args[field] === true;
     else out[field] = String(args[field]).trim().slice(0, limits[field] || 5000);
   }
   return out;
@@ -346,7 +396,11 @@ export function apply(ctx, config = {}) {
         item: { ...OPEN_OBJECT, required: true },
         case_id: { oneOf: [{ type: 'number' }, { type: 'null' }] },
         case_name: { type: 'string', required: true },
+        previous_status: { type: 'string' },
+        completion_worklog_id: { type: 'number' },
         derived: OPEN_OBJECT,
+        stage_suggestion: OPEN_OBJECT,
+        dismissed_inbox: { type: 'array', items: OPEN_OBJECT },
       },
     },
     render: renderJson,
@@ -664,6 +718,51 @@ export function apply(ctx, config = {}) {
       );
       if (scope === 'global') payload.case_id = globalCaseId(args);
       return directWrite('deadline', payload, exec, DEADLINE_FIELDS);
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'anqi_task_update',
+    description: '直接写入更新或核销既有待办（标记完成/放弃/改期/改备注）并盖 AI 戳，人可改可撤；global scope 的 case_id 只能用服务端授予值，可省略以更新所务待办。',
+    parameters: {
+      ...caseIdParameter,
+      id: { type: 'number', required: true, description: 'Existing task id to update or settle.' },
+      status: { type: 'string', enum: ['open', 'done', 'dropped'], description: 'Target status: open/done/dropped.' },
+      title: { type: 'string' },
+      plan_date: { type: 'string', description: 'Optional YYYY-MM-DD planned date; empty string clears it.' },
+      due_on: { type: 'string', description: 'Optional YYYY-MM-DD due date; empty string clears it.' },
+      due_time: { type: 'string', description: 'Optional HH:MM; requires due_on.' },
+      priority: { type: 'string', enum: ['high', 'normal', 'low'] },
+      note: { type: 'string' },
+      skip_worklog: { type: 'boolean', description: 'Set true when you already logged the completed work via anqi_worklog_add in this turn.' },
+    },
+    output: directOutput,
+    async execute(args, exec) {
+      const payload = directPayload(
+        args, ['id', 'status', 'title', 'plan_date', 'due_on', 'due_time', 'priority', 'note', 'skip_worklog'],
+        { status: 20, title: 500, plan_date: 10, due_on: 10, due_time: 5, priority: 20, note: 3000 }
+      );
+      if (scope === 'global') {
+        const caseId = globalCaseId(args, { optional: true });
+        if (caseId !== undefined) payload.case_id = caseId;
+      }
+      return directWrite('task_update', payload, exec, TASK_FIELDS);
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'anqi_inbox_dismiss',
+    description: '直接写入收起已过期或已被新进展满足的收件箱建议（标为系统收起、不污染人工负反馈）并盖 AI 戳，人可改可撤；global scope 必须提供服务端授予的 case_id。',
+    parameters: {
+      ...requiredCaseIdParameter,
+      id: { type: 'number', required: true, description: 'Pending or snoozed inbox item id belonging to this case.' },
+      reason: { type: 'string', required: true, description: 'Short explanation of why this suggestion is obsolete or already completed.' },
+    },
+    output: directOutput,
+    async execute(args, exec) {
+      const payload = directPayload(args, ['id', 'reason'], { reason: 200 });
+      if (scope === 'global') payload.case_id = globalCaseId(args);
+      return directWrite('inbox_dismiss', payload, exec, INBOX_DISMISS_FIELDS);
     },
   }));
 }

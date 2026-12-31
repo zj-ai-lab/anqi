@@ -20,7 +20,7 @@ import { mountAgentDrawer } from './agent-drawer.js';
 import { setLawTexts, basisBtn } from './deadline-basis.js';
 import { openTaskModal } from './calendar-task-modal.js';
 import { appendFolderOptions, defaultGroupFor, groupOf, leafName } from './case-folder-picker.js';
-import { settleDeadline, settleTask } from './record-actions.js';
+import { settleDeadline, settleTask, openBatchSettleTasksModal } from './record-actions.js';
 
 await mountNav();
 
@@ -161,6 +161,38 @@ let stopFolderWatch = () => {};
 
 const daysTo = (dateStr, today = todayStr()) => Math.round((new Date(dateStr) - new Date(today)) / 86400000);
 
+function hideLinkageHint() {
+  const box = document.getElementById('linkage-hint');
+  if (!box) return;
+  box.hidden = true;
+  box.replaceChildren();
+}
+
+function showLinkageHint({ title, detail, primaryLabel, onPrimary, dismissLabel = '暂不' }) {
+  const box = document.getElementById('linkage-hint');
+  if (!box) return;
+  const actions = el('div', { class: 'linkage-hint-actions' });
+  if (primaryLabel && onPrimary) {
+    actions.append(el('button', {
+      class: 'btn small primary', type: 'button',
+      onclick: async () => {
+        hideLinkageHint();
+        await onPrimary();
+      },
+    }, primaryLabel));
+  }
+  actions.append(el('button', {
+    class: 'btn small', type: 'button',
+    onclick: () => hideLinkageHint(),
+  }, dismissLabel));
+  box.replaceChildren(
+    el('b', {}, title),
+    ...(detail ? [el('p', { class: 'linkage-hint-body' }, detail)] : []),
+    actions
+  );
+  box.hidden = false;
+}
+
 async function patchCase(body, msg = '已保存 ✓') {
   let r = await api(`/cases/${id}`, { method: 'PATCH', body });
   if (r.needs_confirm) {
@@ -171,9 +203,45 @@ async function patchCase(body, msg = '已保存 ✓') {
   }
   let text = msg;
   if (r.templated?.length) text += ` → 铺 ${r.templated.length} 条模板待办`;
+  if (r.dismissed_inbox?.length) text += ` · 已自动收起 ${r.dismissed_inbox.length} 条过时建议`;
   if (r.stage_change_log) text += ' · 已记入时间线';
   toast(text);
   await load();
+
+  if (r.missing_event_suggestion) {
+    const suggestion = r.missing_event_suggestion;
+    showLinkageHint({
+      title: `尚未登记「${suggestion.event_label}」程序事件`,
+      detail: suggestion.reason,
+      primaryLabel: `去补录「${suggestion.event_label}」`,
+      onPrimary: () => {
+        revealRecordForm('event-form');
+        const typeSelect = document.querySelector('#event-form select[name="type"]');
+        if (typeSelect && [...typeSelect.options].some((o) => o.value === suggestion.suggested_event_type)) {
+          typeSelect.value = suggestion.suggested_event_type;
+        }
+      },
+    });
+  } else if (Object.hasOwn(body, 'stage')) {
+    hideLinkageHint();
+  }
+
+  if (r.stale_stage_tasks?.length) {
+    await openBatchSettleTasksModal({
+      title: '阶段已推进：处理上阶段未结待办',
+      hint: '勾选已经办完或不再需要的待办；未勾选的会继续保留。',
+      tasks: r.stale_stage_tasks,
+      onChanged: load,
+    });
+  } else if (r.remaining_open_tasks?.length) {
+    const word = r.status === 'closed' ? '结案' : '搁置';
+    await openBatchSettleTasksModal({
+      title: `案件已${word}：处理剩余未结待办`,
+      hint: `案件${word}后这些待办已从今日看板隐藏；你可以现在一并核销或保留。`,
+      tasks: r.remaining_open_tasks,
+      onChanged: load,
+    });
+  }
 }
 
 // ---- 表单绑定 ----
@@ -484,6 +552,7 @@ document.getElementById('event-form').addEventListener('submit', async (e) => {
   const parts = [];
   if (nd) parts.push(`派生 ${nd} 条期限`);
   if (nt) parts.push(`${nt} 条录入任务`);
+  if (r.dismissed_inbox?.length) parts.push(`已自动收起 ${r.dismissed_inbox.length} 条过时建议`);
   if (uploaded) parts.push(`${uploaded} 份文书入夹`);
   if (coverageWarnings.length) {
     parts.push(`⚠️ 节假日数据缺 ${coverageWarnings.map((w) => `${w.name}（${w.due_on}，缺 ${w.missing_years.join('、')} 年）`).join('、')}`);
@@ -492,6 +561,15 @@ document.getElementById('event-form').addEventListener('submit', async (e) => {
   e.target.reset();
   await load();
   await loadFiles();
+  if (r.stage_suggestion) {
+    const s = r.stage_suggestion;
+    showLinkageHint({
+      title: `建议推进阶段至「${s.suggested_stage}」`,
+      detail: s.reason,
+      primaryLabel: `推进到「${s.suggested_stage}」`,
+      onPrimary: () => patchCase({ stage: s.suggested_stage }, '阶段已变更 ✓'),
+    });
+  }
 });
 
 document.getElementById('deadline-form').addEventListener('submit', async (e) => {
@@ -854,12 +932,22 @@ function feeWaiverButton(f, refreshFinancials) {
         ? `恢复「${f.label}」为待收？它会重新进入待收与逾期统计，原分成办法仍保留。`
         : `减免「${f.label}」？它会退出待收与逾期统计；本操作不会生成或删除分成，之后可以恢复。`;
       if (!confirm(message)) return;
-      await api(`/fees/${f.id}`, {
+      const result = await api(`/fees/${f.id}`, {
         method: 'PATCH',
         body: { status: restoring ? 'unpaid' : 'waived', version: f.version },
       });
-      toast(restoring ? '已恢复为待收 ✓' : '已减免，可随时恢复 ✓');
+      let msg = restoring ? '已恢复为待收 ✓' : '已减免，可随时恢复 ✓';
+      if (result.dismissed_inbox?.length) msg += ` · 已收起 ${result.dismissed_inbox.length} 条催收建议`;
+      toast(msg);
       await refreshFinancials();
+      if (!restoring && result.linked_open_tasks?.length) {
+        await openBatchSettleTasksModal({
+          title: '关联催款待办一并处理？',
+          hint: '这笔款项已减免，以下关联待办仍处于未结状态。',
+          tasks: result.linked_open_tasks,
+          onChanged: load,
+        });
+      }
     },
   }, restoring ? '恢复待收' : '减免');
 }
@@ -1289,13 +1377,13 @@ async function loadShares() {
 }
 
 // ---- 待办 ----
-function taskRow(t) {
+function taskRow(t, hint = null) {
   const dl = t.due_on ? daysTo(t.due_on) : null;
   const dueCls = dl === null ? '' : dl < 0 ? 'chip c-red' : dl <= 3 ? 'chip c-amber' : 'chip';
   const urgencyClass = dl === null ? '' : dl < 0 ? ' is-overdue' : dl <= 3 ? ' is-soon' : '';
   // 本案页的待办不带 case_name，补上给弹层显示；已在本案里，不再给「打开案件」
   const open = () => openTaskModal({ ...t, case_name: bundle.case.name }, { onChanged: load, showCaseLink: false });
-  return el('div', {
+  const row = el('div', {
     class: `todo-row is-openable${urgencyClass}`,
     onclick: (e) => { if (!e.target.closest('a, button, input, label')) open(); },
   },
@@ -1313,6 +1401,14 @@ function taskRow(t) {
     el('span', { class: 't-chips' },
       t.priority === 'high' ? el('span', { class: 'pill crit' }, '优先') : null,
       t.origin !== 'manual' ? el('span', { class: 'pill acc' }, t.origin === 'llm' ? 'AI' : '模板') : null,
+      (() => {
+        if (!t.stage || !bundle.case.stage || t.stage === bundle.case.stage) return null;
+        const tIdx = bundle.stages.indexOf(t.stage);
+        const cIdx = bundle.stages.indexOf(bundle.case.stage);
+        return tIdx >= 0 && cIdx >= 0 && tIdx < cIdx
+          ? el('span', { class: 'chip c-amber' }, `上阶段 · ${t.stage}`)
+          : null;
+      })(),
       t.plan_date ? el('span', { class: 'chip' }, `计划 ${t.plan_date.slice(5)}`) : null,
       t.due_on ? el('span', { class: dueCls }, `截止 ${t.due_on.slice(5)}`) : null
     ),
@@ -1336,6 +1432,34 @@ function taskRow(t) {
         class: 'btn small danger', type: 'button', 'aria-label': `删除：${t.title}`,
         onclick: async () => { if (!confirm(`删除待办「${t.title}」？`)) return; await api(`/tasks/${t.id}`, { method: 'DELETE' }); toast('已删除'); load(); },
       }, '删')
+    )
+  );
+  if (!hint) return row;
+  return el('div', { class: 'todo-item-wrap' },
+    row,
+    el('div', { class: 'todo-hint-row', role: 'status' },
+      el('span', { class: 'chip c-amber' }, 'AI 疑似已完成'),
+      el('span', { class: 'todo-hint-reason' }, hint.reason || '检测到最新进展可能已完成该待办'),
+      el('span', { class: 'todo-hint-actions' },
+        el('button', {
+          class: 'btn small primary', type: 'button',
+          onclick: async (e) => {
+            e.stopPropagation();
+            await api(`/reconcile-hints/${hint.id}/confirm`, { method: 'POST', body: {} });
+            toast('已确认完成 ✓');
+            load();
+          },
+        }, '确认完成'),
+        el('button', {
+          class: 'btn small', type: 'button',
+          onclick: async (e) => {
+            e.stopPropagation();
+            await api(`/reconcile-hints/${hint.id}/dismiss`, { method: 'POST', body: {} });
+            toast('已忽略提示');
+            load();
+          },
+        }, '忽略')
+      )
     )
   );
 }
@@ -1842,9 +1966,13 @@ function render() {
   }
 
   // 未结待办
+  const hintByTaskId = new Map();
+  for (const h of bundle.reconcile_hints || []) {
+    if (!hintByTaskId.has(h.task_id)) hintByTaskId.set(h.task_id, h);
+  }
   const open = bundle.tasks.filter((t) => t.status === 'open');
   const tbox = document.getElementById('open-tasks');
-  tbox.replaceChildren(...open.map(taskRow));
+  tbox.replaceChildren(...open.map((t) => taskRow(t, hintByTaskId.get(t.id) || null)));
   if (!open.length) tbox.append(el('div', { class: 'section-empty' },
     el('span', {}, '无未结待办'),
     el('button', {
@@ -1855,6 +1983,40 @@ function render() {
   ));
   document.getElementById('tasks-count').textContent = open.length ? `${open.length} 项` : '';
   document.getElementById('case-action-badge').textContent = pend.length + advisoryPend.length + open.length || '';
+
+  // AI 已自动核销（保留最近 5 条，可一键撤销）
+  const aiSettledBox = document.getElementById('ai-settled-tasks');
+  if (aiSettledBox) {
+    const aiSettled = bundle.tasks
+      .filter((t) => t.status === 'done' && t.settled_by === 'ai')
+      .sort((a, b) => String(b.done_at || '').localeCompare(String(a.done_at || '')) || b.id - a.id)
+      .slice(0, 5);
+    if (!aiSettled.length) {
+      aiSettledBox.hidden = true;
+      aiSettledBox.replaceChildren();
+    } else {
+      aiSettledBox.hidden = false;
+      aiSettledBox.replaceChildren(
+        el('div', { class: 'ai-settled-head' }, `AI 已自动核销（${aiSettled.length}）`),
+        ...aiSettled.map((t) => el('div', { class: 'ai-settled-row' },
+          el('div', { class: 'ai-settled-main' },
+            el('span', { class: 'pill acc' }, 'AI 核销'),
+            el('span', { class: 'ai-settled-title' }, t.title),
+            t.settled_reason ? el('span', { class: 'ai-settled-reason' }, t.settled_reason) : null,
+            t.done_at ? el('span', { class: 'meta mono' }, String(t.done_at).slice(0, 10)) : null
+          ),
+          el('button', {
+            class: 'btn small', type: 'button',
+            onclick: async () => {
+              await api(`/tasks/${t.id}`, { method: 'PATCH', body: { status: 'open' } });
+              toast('已撤销核销，恢复为未结待办');
+              load();
+            },
+          }, '撤销核销')
+        ))
+      );
+    }
+  }
 
   // 时间线合流：event / deadline / worklog
   const items = [

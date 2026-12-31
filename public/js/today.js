@@ -209,13 +209,13 @@ function runwayPanel(items) {
 }
 
 // ── 今日待办 ────────────────────────────────────────────────────────
-function taskRow(t, today) {
+function taskRow(t, today, hint = null) {
   const overdue = !!t.due_on && t.due_on < today;
   const noDate = !t.due_on && !t.plan_date;
   const tail = t.due_on ? `截止 ${md(t.due_on)}` : (t.plan_date ? `计划 ${md(t.plan_date)}` : '');
   const open = () => openTaskModal(t, { onChanged: load });
   // 整行可点开编辑（行 hover 本来就高亮）；勾选框、案件链接各管各的
-  return el('div', {
+  const row = el('div', {
     class: `todo-row is-openable${overdue ? ' is-overdue' : ''}`,
     onclick: (e) => { if (!e.target.closest('a, button, input, label')) open(); },
   },
@@ -245,6 +245,34 @@ function taskRow(t, today) {
       ? el('span', { class: 't-key' }, el('span', { class: 'chip' }, '未排期'))
       : (tail ? el('span', { class: 't-key' }, el('span', { class: 'meta' }, tail)) : null)
   );
+  if (!hint) return row;
+  return el('div', { class: 'todo-item-wrap' },
+    row,
+    el('div', { class: 'todo-hint-row', role: 'status' },
+      el('span', { class: 'chip c-amber' }, 'AI 疑似已完成'),
+      el('span', { class: 'todo-hint-reason' }, hint.reason || '检测到最新进展可能已完成该待办'),
+      el('span', { class: 'todo-hint-actions' },
+        el('button', {
+          class: 'btn small primary', type: 'button',
+          onclick: async (e) => {
+            e.stopPropagation();
+            await api(`/reconcile-hints/${hint.id}/confirm`, { method: 'POST', body: {} });
+            toast('已确认完成 ✓');
+            load();
+          },
+        }, '确认完成'),
+        el('button', {
+          class: 'btn small', type: 'button',
+          onclick: async (e) => {
+            e.stopPropagation();
+            await api(`/reconcile-hints/${hint.id}/dismiss`, { method: 'POST', body: {} });
+            toast('已忽略提示');
+            load();
+          },
+        }, '忽略')
+      )
+    )
+  );
 }
 
 // ── 收件箱 · 待裁决 ─────────────────────────────────────────────────
@@ -268,6 +296,7 @@ function inboxRow(i) {
       p.basis ? el('div', { class: 'inb-src' }, `依据：${p.basis}`) : null,
       i.change_summary ? el('div', { class: 'inb-src' }, `↻ ${i.change_summary}`) : null,
       el('div', { class: 'inb-src' }, `来源：${i.source}`, i.case_name ? ` · ${i.case_name}` : '',
+        i.stage ? ` · ${i.stage}` : '',
         // seen_count 自增的含义按来源分叉：L2 的「周检」是真的周期性重复扫描命中；
         // agent-propose 的 seen_count 自增来自模型在同一个 turn 内对同一 proposal_id
         // 的重试（见 recommendations.js enqueueAgentProposal 的 coalesced 分支），
@@ -507,22 +536,27 @@ async function load() {
   );
   fill('sec-hearings', d.hearings.map((h) => hearRow(h, today)), '七日内无开庭');
 
+  const hintByTaskId = new Map();
+  for (const h of d.reconcile_hints || []) {
+    if (!hintByTaskId.has(h.task_id)) hintByTaskId.set(h.task_id, h);
+  }
+
   // 今日待办
   document.getElementById('tasks-meta').replaceChildren(
     m(`${d.today_tasks.length} 项`), sep(), '未结共 ', m(d.counts.open_tasks)
   );
-  fill('sec-tasks', d.today_tasks.map((t) => taskRow(t, today)), '今日无到期待办');
+  fill('sec-tasks', d.today_tasks.map((t) => taskRow(t, today, hintByTaskId.get(t.id) || null)), '今日无到期待办');
 
   // 本周待办（今日 < effective ≤ today+7，与今日互斥）
   document.getElementById('weektasks-meta').replaceChildren(
     m(`${d.week_tasks.length} 项`), sep(), '未结共 ', m(d.counts.open_tasks)
   );
-  fill('sec-weektasks', d.week_tasks.map((t) => taskRow(t, today)), '本周无新增待办');
+  fill('sec-weektasks', d.week_tasks.map((t) => taskRow(t, today, hintByTaskId.get(t.id) || null)), '本周无新增待办');
 
   // 全部待办（兜底，含无日期「未排期」项）
   const allOverdue = d.all_tasks.filter((t) => t.due_on && t.due_on < today).length;
   document.getElementById('alltasks-meta').textContent = `全部 ${d.all_tasks.length} 条 · 逾期 ${allOverdue}`;
-  fill('sec-alltasks', d.all_tasks.map((t) => taskRow(t, today)), '没有未结待办');
+  fill('sec-alltasks', d.all_tasks.map((t) => taskRow(t, today, hintByTaskId.get(t.id) || null)), '没有未结待办');
 
   // 待收款
   const feeSum = d.fees_due.reduce((s, f) => s + (f.amount || 0), 0);

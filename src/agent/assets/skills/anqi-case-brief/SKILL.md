@@ -46,6 +46,24 @@ is the day it happened, today by default); something still to do goes to
 hearing or procedural event with a stated date goes to `anqi_event_add`; phone,
 address, ID number or employer goes to `anqi_contact_upsert`. Report each write.
 
+## Closed-loop review before proposing or settling work
+
+Before proposing a new task or recording completed work, call `anqi_case_get` to
+check `tasks`, `pending_inbox`, `worklog_recent`, `worklog_older_summary`,
+`recommendations_recent`, and `case_progress`. Never re-propose work that is
+already open, already completed in worklogs, or already declined by the lawyer
+in the same state.
+
+When new facts clearly complete an existing open task (for example, the lawyer
+reports finishing it or a procedural event/worklog already proves it is done):
+- Call `anqi_task_update` with `status: "done"` (`skip_worklog: true` when you
+  already wrote a detailed `anqi_worklog_add` entry in this turn).
+- Call `anqi_inbox_dismiss` to close any `pending_inbox` recommendation clearly
+  satisfied or made obsolete by those facts (system-dismissed cards can be
+  reopened by the lawyer and do not pollute negative feedback).
+- If unsure whether a task or suggestion matches, report it and ask instead of
+  guessing.
+
 ## Proposing work
 
 `anqi_inbox_propose` is for work only the lawyer can decide or perform —

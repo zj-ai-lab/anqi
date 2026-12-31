@@ -70,7 +70,7 @@ export function buildDigest(caseId = null) {
   const todayTasks = db
     .prepare(
       `SELECT t.*, c.name AS case_name FROM tasks t LEFT JOIN cases c ON c.id = t.case_id
-       WHERE t.status = 'open' AND (
+       WHERE t.status = 'open' AND (t.case_id IS NULL OR c.status = 'active') AND (
          (t.plan_date != '' AND t.plan_date <= ?) OR (t.due_on != '' AND t.due_on <= ?)
        )
        ORDER BY t.priority = 'high' DESC, COALESCE(NULLIF(t.due_on, ''), t.plan_date)`
@@ -82,11 +82,11 @@ export function buildDigest(caseId = null) {
   // 本周：今日之外、effective ≤ today+7——故须排除 due_on≤d3（那些已被今日层「due 临近」吃走），
   //       才能与今日严格互斥；
   // 全部（allOpenTasks）：所有 open，effective 为空者沉底（标「未排期」）。
-  // 今日/本周互斥，二者都是全部的子集；三层均不过滤 case.status（无挂案件的全所待办也照显）。
+  // 今日/本周互斥，二者都是全部的子集；只看在办案件与无挂案件的全所待办（结案/搁置待办不扰动看板）。
   const weekTasks = db
     .prepare(
       `SELECT t.*, c.name AS case_name FROM tasks t LEFT JOIN cases c ON c.id = t.case_id
-       WHERE t.status = 'open'
+       WHERE t.status = 'open' AND (t.case_id IS NULL OR c.status = 'active')
          AND COALESCE(NULLIF(t.due_on, ''), NULLIF(t.plan_date, '')) > ?
          AND COALESCE(NULLIF(t.due_on, ''), NULLIF(t.plan_date, '')) <= ?
          AND (t.due_on = '' OR t.due_on > ?)
@@ -97,9 +97,20 @@ export function buildDigest(caseId = null) {
   const allOpenTasks = db
     .prepare(
       `SELECT t.*, c.name AS case_name FROM tasks t LEFT JOIN cases c ON c.id = t.case_id
-       WHERE t.status = 'open'
+       WHERE t.status = 'open' AND (t.case_id IS NULL OR c.status = 'active')
        ORDER BY COALESCE(NULLIF(t.due_on, ''), NULLIF(t.plan_date, ''), '9999-12-31'),
                 t.priority = 'high' DESC, t.id`
+    )
+    .all();
+
+  const reconcileHints = db
+    .prepare(
+      `SELECT h.*, t.title AS task_title, c.name AS case_name
+         FROM task_reconcile_hints h
+         JOIN tasks t ON t.id = h.task_id
+         JOIN cases c ON c.id = h.case_id
+        WHERE h.status = 'pending' AND t.status = 'open' AND c.status = 'active'
+        ORDER BY h.id DESC`
     )
     .all();
 
@@ -139,8 +150,14 @@ export function buildDigest(caseId = null) {
 
   const counts = {
     active_cases: db.prepare("SELECT COUNT(*) c FROM cases WHERE status = 'active'").get().c,
-    inbox_pending: db.prepare("SELECT COUNT(*) c FROM inbox WHERE status = 'pending'").get().c,
-    open_tasks: db.prepare("SELECT COUNT(*) c FROM tasks WHERE status = 'open'").get().c,
+    inbox_pending: db.prepare(
+      `SELECT COUNT(*) c FROM inbox i LEFT JOIN cases c ON c.id = i.case_id
+        WHERE i.status = 'pending' AND (i.case_id IS NULL OR c.status = 'active')`
+    ).get().c,
+    open_tasks: db.prepare(
+      `SELECT COUNT(*) c FROM tasks t LEFT JOIN cases c ON c.id = t.case_id
+        WHERE t.status = 'open' AND (t.case_id IS NULL OR c.status = 'active')`
+    ).get().c,
     unpaid_fees: db.prepare(
       `SELECT COALESCE(SUM(f.amount),0) s FROM fee_items f
         WHERE f.status = 'unpaid' AND f.amount IS NOT NULL AND ${ownFee}`
@@ -158,6 +175,7 @@ export function buildDigest(caseId = null) {
     today_tasks: todayTasks,     // ✅ 今日计划（plan_date 到期或 due 临近的待办）
     week_tasks: weekTasks,       // ✅ 本周待办（今日 < effective ≤ today+7，与今日互斥）
     all_tasks: allOpenTasks,     // ✅ 全部未结待办（兜底，含无日期「未排期」项）
+    reconcile_hints: reconcileHints, // 疑似已完成待办确认提示（Phase 3）
     fees_due: feesDue,           // 💰 待收款（有到期日、30 日内或逾期）
     shares_pending: sharesPending, // 🤝 待分成（本月+逾期）
   };
@@ -185,6 +203,7 @@ export function buildDigest(caseId = null) {
     today_tasks: byCaseId(full.today_tasks),
     week_tasks: byCaseId(full.week_tasks),
     all_tasks: byCaseId(full.all_tasks),
+    reconcile_hints: byCaseId(full.reconcile_hints),
     fees_due: byCaseId(full.fees_due),
     shares_pending: byCaseId(full.shares_pending),
   };

@@ -7,6 +7,8 @@ import { todayCN, isDate } from '../lib/dates.js';
 import { isEventType } from '../lib/vocab.js';
 import { deriveForEvent, recalcPreview, applyRecalc, recomputeForDeadline, hasManualParams, enrichDeadlineRow } from '../lib/engine.js';
 import { suggestPrecondition, PRECONDITION_SUGGESTION_REASON } from '../lib/precondition-suggest.js';
+import { onEventCreated, onDeadlineSettled, onTaskSettled } from '../lib/case-linkage.js';
+import { semanticReconciler } from '../lib/semantic-reconciler.js';
 import { parseQuick, llmReady } from '../lib/llm.js';
 import { normalizeDate, normalizeTime } from '../lib/cn-datetime.js';
 import {
@@ -50,7 +52,7 @@ function taskView(id) {
 
 const FILES_ROOT = process.env.ANJIAN_FILES_ROOT || '';
 
-export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 'manual' }) {
+export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 'manual', skipReconcile = false }) {
   const c = caseForWrite(caseId);
   const b = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
   if (!isEventType(b.type)) throw recordError('type 非法（见 /api/meta 词表）');
@@ -61,7 +63,7 @@ export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 
   const normalizedCreatedBy = ['manual', 'llm', 'import'].includes(createdBy) ? createdBy : 'manual';
   // 身份上下文与业务写同事务（024）：事件、引擎派生出的期限/待办一起记到同一个 actor 名下。
   // 本函数被 HTTP 路由与 agent 直写共用，包在这里两边都覆盖，不必各自记得包一次。
-  return withChangeContext({ actor }, () => {
+  const result = withChangeContext({ actor }, () => {
     const info = db.prepare(
       `INSERT INTO events (case_id, type, occurred_on, occurred_time, location, service_method, instrument, note, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -74,8 +76,11 @@ export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 
     const caseRow = db.prepare('SELECT * FROM cases WHERE id = ?').get(c.id);
     const derived = deriveForEvent(row, caseRow, actor);
     const precondition_suggestion = suggestPrecondition(b.type, caseRow);
-    return { row, derived, precondition_suggestion };
+    const { stage_suggestion, dismissed_inbox } = onEventCreated({ event: row, caseRow, derived, actor });
+    return { row, derived, precondition_suggestion, stage_suggestion, dismissed_inbox };
   });
+  if (!skipReconcile) semanticReconciler.scheduleEventReconcile(result.row);
+  return result;
 }
 
 export function createDeadlineRecord({
@@ -147,7 +152,7 @@ export function createTaskRecord({ caseId = null, payload, actor = 'web', origin
   });
 }
 
-export function createWorklogRecord({ caseId = null, payload, actor = 'web', createdBy = 'manual' }) {
+export function createWorklogRecord({ caseId = null, payload, actor = 'web', createdBy = 'manual', skipReconcile = false }) {
   const b = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
   const content = String(b.content ?? '').trim();
   if (!content) throw recordError('content 必填');
@@ -156,7 +161,7 @@ export function createWorklogRecord({ caseId = null, payload, actor = 'web', cre
   const normalizedCaseId = caseId === null || caseId === undefined || caseId === '' ? null : Number(caseId);
   if (normalizedCaseId !== null) caseForWrite(normalizedCaseId);
   const normalizedCreatedBy = ['manual', 'ai', 'import'].includes(createdBy) ? createdBy : 'manual';
-  return withChangeContext({ actor }, () => {
+  const row = withChangeContext({ actor }, () => {
     const info = db.prepare(
       'INSERT INTO worklog (case_id, worked_on, content, minutes, artifacts, created_by) VALUES (?, ?, ?, ?, ?, ?)'
     ).run(
@@ -167,12 +172,16 @@ export function createWorklogRecord({ caseId = null, payload, actor = 'web', cre
     audit(actor, 'create', 'worklog', info.lastInsertRowid, content.slice(0, 50));
     return db.prepare('SELECT * FROM worklog WHERE id = ?').get(info.lastInsertRowid);
   });
+  if (!skipReconcile && row.case_id != null) {
+    semanticReconciler.scheduleWorklogReconcile(row);
+  }
+  return row;
 }
 
 // ---------- events ----------
 r.post('/cases/:id/events', (req, res) => {
   try {
-    const { row, derived, precondition_suggestion } = createEventRecord({
+    const { row, derived, precondition_suggestion, stage_suggestion, dismissed_inbox } = createEventRecord({
       caseId: Number(req.params.id),
       payload: req.body,
       actor: req.actor,
@@ -185,7 +194,14 @@ r.post('/cases/:id/events', (req, res) => {
         due_on: deadline.due_on,
         missing_years: deadline.coverage_missing_years || [],
       }));
-    res.json({ ...row, derived, ...(coverage_warnings.length ? { coverage_warnings } : {}), ...(precondition_suggestion ? { precondition_suggestion } : {}) });
+    res.json({
+      ...row,
+      derived,
+      ...(coverage_warnings.length ? { coverage_warnings } : {}),
+      ...(precondition_suggestion ? { precondition_suggestion } : {}),
+      ...(stage_suggestion ? { stage_suggestion } : {}),
+      dismissed_inbox,
+    });
   } catch (error) {
     responseError(res, error);
   }
@@ -354,6 +370,7 @@ r.patch('/deadlines/:id', (req, res) => {
     sets.push("done_at = datetime('now','+8 hours')");
   }
   let updated;
+  let deadlineLinkage = { dismissed_inbox: [], linked_open_tasks: [] };
   // 身份上下文与业务写同事务：一次 PATCH 可能连改两轮（先落手动参数，再由引擎按参数
   // 重算届满日），两轮变更同属一个 actor，必须记在同一上下文里，故整段包起来。
   withChangeContext({ actor: req.actor }, () => {
@@ -373,9 +390,12 @@ r.patch('/deadlines/:id', (req, res) => {
       audit(req.actor, 'manual-params', 'deadline', row.id,
         `${touchedManual.join(',')} → ${updated.due_on}${updated.override_reason ? '｜理由：' + updated.override_reason : ''}`);
     }
+    if (row.status !== updated.status && ['done', 'waived'].includes(updated.status)) {
+      deadlineLinkage = onDeadlineSettled({ deadline: updated, newStatus: updated.status, actor: req.actor });
+    }
     audit(req.actor, 'update', 'deadline', row.id, Object.keys(b).join(','));
   });
-  res.json(enrichDeadlineRow(updated));
+  res.json({ ...enrichDeadlineRow(updated), ...deadlineLinkage });
 });
 
 r.delete('/deadlines/:id', (req, res) => {
@@ -414,10 +434,88 @@ r.post('/tasks', (req, res) => {
   }
 });
 
-r.patch('/tasks/:id', (req, res) => {
-  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(req.params.id);
-  if (!row) return res.status(404).json({ error: '待办不存在' });
+r.post('/tasks/batch-settle', (req, res) => {
   const b = req.body || {};
+  const status = b.status;
+  if (!['done', 'dropped'].includes(status)) {
+    return res.status(400).json({ error: 'status 须为 done 或 dropped' });
+  }
+  const rawIds = b.ids;
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    return res.status(400).json({ error: 'ids 须为非空数组' });
+  }
+  if (rawIds.length > 200) {
+    return res.status(400).json({ error: '单次最多处理 200 条待办' });
+  }
+  const nums = rawIds.map((x) => Number(x));
+  if (nums.some((n) => !Number.isInteger(n) || n <= 0)) {
+    return res.status(400).json({ error: 'ids 须为正整数' });
+  }
+  const ids = [...new Set(nums)];
+  const updated_ids = [];
+  const skipped_ids = [];
+  const completion_worklogs = [];
+  const dismissed_inbox = [];
+  withChangeContext({ actor: req.actor }, () => {
+    for (const id of ids) {
+      const current = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
+      if (!current || current.status !== 'open') {
+        skipped_ids.push(id);
+        continue;
+      }
+      if (status === 'done') {
+        db.prepare("UPDATE tasks SET status = 'done', done_at = datetime('now','+8 hours'), settled_by = 'user', settled_reason = '', settled_source_entity = '', settled_source_id = NULL WHERE id = ? AND status = 'open'").run(id);
+      } else {
+        db.prepare("UPDATE tasks SET status = 'dropped', done_at = '', settled_by = '', settled_reason = '', settled_source_entity = '', settled_source_id = NULL WHERE id = ? AND status = 'open'").run(id);
+      }
+      db.prepare("UPDATE task_reconcile_hints SET status = ?, decided_at = datetime('now','+8 hours') WHERE task_id = ? AND status = 'pending'")
+        .run(status === 'done' ? 'confirmed' : 'dismissed', id);
+      const updated = taskView(id);
+      updated_ids.push(id);
+      audit(req.actor, 'batch-settle', 'task', id, status);
+      if (status === 'done') {
+        const log = createWorklogRecord({
+          caseId: updated.case_id,
+          payload: { worked_on: todayCN(), content: `完成待办：${updated.title}` },
+          actor: req.actor,
+          createdBy: 'manual',
+          skipReconcile: true,
+        });
+        completion_worklogs.push(log);
+      }
+      const linkage = onTaskSettled({ task: updated, newStatus: status, actor: req.actor });
+      dismissed_inbox.push(...linkage.dismissed_inbox);
+    }
+  });
+  res.json({ updated_ids, skipped_ids, completion_worklogs, dismissed_inbox });
+});
+
+export function updateTaskRecord({
+  caseId = null,
+  taskId,
+  payload,
+  actor = 'web',
+  worklogCreatedBy = 'manual',
+  allowCrossCase = false,
+  settledBy = 'user',
+  settledReason = '',
+  settledSourceEntity = '',
+  settledSourceId = null,
+}) {
+  const normalizedTaskId = Number(taskId);
+  if (!Number.isInteger(normalizedTaskId) || normalizedTaskId <= 0) {
+    throw recordError('待办 id 非法', 400, 'task_id_invalid');
+  }
+  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(normalizedTaskId);
+  if (!row) throw recordError('待办不存在', 404, 'task_not_found');
+  if (!allowCrossCase) {
+    if (caseId !== null) {
+      if (row.case_id !== caseId) throw recordError('待办不存在或不属于该案件', 404, 'task_not_found');
+    } else if (row.case_id !== null) {
+      throw recordError('不能修改属于具体案件的待办', 403, 'case_id_required');
+    }
+  }
+  const b = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
   const sets = [];
   const args = [];
   const hasPlanDate = Object.hasOwn(b, 'plan_date');
@@ -429,10 +527,10 @@ r.patch('/tasks/:id', (req, res) => {
   let clampedPlanDate = false;
   let clampedDueOn = false;
   for (const [field, value] of [['plan_date', planDate], ['due_on', dueOn]]) {
-    if (value !== '' && !isDate(value)) return res.status(400).json({ error: `${field} 须为 YYYY-MM-DD` });
+    if (value !== '' && !isDate(value)) throw recordError(`${field} 须为 YYYY-MM-DD`);
   }
   if (hasPlanDate && hasDueOn && planDate && dueOn && planDate > dueOn) {
-    return res.status(400).json({ error: 'plan_date 不得晚于 due_on' });
+    throw recordError('plan_date 不得晚于 due_on');
   }
   if (hasPlanDate && !hasDueOn && planDate && dueOn && planDate > dueOn) {
     dueOn = planDate;
@@ -442,8 +540,8 @@ r.patch('/tasks/:id', (req, res) => {
     planDate = dueOn;
     clampedPlanDate = true;
   }
-  if (dueTime !== '' && !isTime(dueTime)) return res.status(400).json({ error: 'due_time 须为 HH:MM' });
-  if (dueTime && !dueOn && hasDueTime) return res.status(400).json({ error: 'due_time 需要先填写 due_on' });
+  if (dueTime !== '' && !isTime(dueTime)) throw recordError('due_time 须为 HH:MM');
+  if (dueTime && !dueOn && hasDueTime) throw recordError('due_time 需要先填写 due_on');
   if (!dueOn) dueTime = '';
   if (hasPlanDate) { sets.push('plan_date = ?'); args.push(planDate); }
   if (hasDueOn || clampedDueOn) { sets.push('due_on = ?'); args.push(dueOn); }
@@ -451,37 +549,83 @@ r.patch('/tasks/:id', (req, res) => {
   if (hasDueTime || (!dueOn && row.due_time)) { sets.push('due_time = ?'); args.push(dueTime); }
   for (const f of ['title', 'priority', 'status', 'note', 'stage']) {
     if (!(f in b)) continue;
-    if (f === 'status' && !['open', 'done', 'dropped'].includes(b.status)) return res.status(400).json({ error: 'status 非法' });
-    if (f === 'priority' && !['high', 'normal', 'low'].includes(b.priority)) return res.status(400).json({ error: 'priority 非法' });
+    if (f === 'status' && !['open', 'done', 'dropped'].includes(b.status)) throw recordError('status 非法');
+    if (f === 'priority' && !['high', 'normal', 'low'].includes(b.priority)) throw recordError('priority 非法');
     sets.push(`${f} = ?`);
     args.push(b[f] ?? '');
   }
-  if (!sets.length) return res.status(400).json({ error: '无可更新字段' });
+  if (!sets.length) throw recordError('无可更新字段');
   const wantsDone = b.status === 'done';
+  const skipWorklog = b.skip_worklog === true;
+  let previousStatus = row.status;
   let updated;
   let completionWorklog = null;
-  withChangeContext({ actor: req.actor }, () => {
+  let taskLinkage = { dismissed_inbox: [] };
+  withChangeContext({ actor }, () => {
     const current = db.prepare('SELECT * FROM tasks WHERE id = ?').get(row.id);
+    previousStatus = current.status;
     const txSets = [...sets];
     const txArgs = [...args];
     const isCompleting = wantsDone && current.status !== 'done';
-    if (isCompleting) txSets.push("done_at = datetime('now','+8 hours')");
-    // 重新打开 / 撤销完成：离开 done 态即清完成时刻，免得「未结待办」带着旧的 done_at
-    if ('status' in b && b.status !== 'done' && current.status === 'done') txSets.push("done_at = ''");
+    if (isCompleting) {
+      const safeSettledBy = settledBy === 'ai' ? 'ai' : 'user';
+      const safeSourceEntity = ['worklog', 'event'].includes(settledSourceEntity) ? settledSourceEntity : '';
+      const safeSourceId = safeSourceEntity && Number.isInteger(Number(settledSourceId)) && Number(settledSourceId) > 0
+        ? Number(settledSourceId)
+        : null;
+      txSets.push("done_at = datetime('now','+8 hours')", 'settled_by = ?', 'settled_reason = ?', 'settled_source_entity = ?', 'settled_source_id = ?');
+      txArgs.push(safeSettledBy, String(settledReason || '').trim().slice(0, 120), safeSourceEntity, safeSourceId);
+    }
+    // 重新打开 / 撤销完成：离开 done 态即清完成时刻与 AI 核销溯源，免得「未结待办」带着旧的 done_at
+    if ('status' in b && b.status !== 'done' && current.status === 'done') {
+      txSets.push("done_at = ''", "settled_by = ''", "settled_reason = ''", "settled_source_entity = ''", 'settled_source_id = NULL');
+    }
     db.prepare(`UPDATE tasks SET ${txSets.join(', ')} WHERE id = ?`).run(...txArgs, row.id);
     updated = taskView(row.id);
-    audit(req.actor, 'update', 'task', row.id, Object.keys(b).join(','));
-    if (isCompleting) {
+    audit(actor, 'update', 'task', row.id, Object.keys(b).join(','));
+    if (isCompleting && !skipWorklog) {
       const content = `完成待办：${updated.title}`;
       completionWorklog = createWorklogRecord({
         caseId: updated.case_id,
         payload: { worked_on: todayCN(), content },
-        actor: req.actor,
-        createdBy: 'manual',
+        actor,
+        createdBy: worklogCreatedBy,
+        skipReconcile: true,
       });
     }
+    if (current.status === 'open' && ['done', 'dropped'].includes(updated.status)) {
+      db.prepare("UPDATE task_reconcile_hints SET status = ?, decided_at = datetime('now','+8 hours') WHERE task_id = ? AND status = 'pending'")
+        .run(updated.status === 'done' ? 'confirmed' : 'dismissed', row.id);
+    }
+    if (current.status !== updated.status && ['done', 'dropped'].includes(updated.status)) {
+      taskLinkage = onTaskSettled({ task: updated, newStatus: updated.status, actor });
+    }
   });
-  res.json({ ...updated, completion_worklog: completionWorklog });
+  return {
+    task: updated,
+    previous_status: previousStatus,
+    completion_worklog: completionWorklog,
+    dismissed_inbox: taskLinkage.dismissed_inbox,
+  };
+}
+
+r.patch('/tasks/:id', (req, res) => {
+  try {
+    const result = updateTaskRecord({
+      taskId: req.params.id,
+      payload: req.body,
+      actor: req.actor,
+      worklogCreatedBy: 'manual',
+      allowCrossCase: true,
+    });
+    res.json({
+      ...result.task,
+      completion_worklog: result.completion_worklog,
+      dismissed_inbox: result.dismissed_inbox,
+    });
+  } catch (error) {
+    responseError(res, error);
+  }
 });
 
 r.delete('/tasks/:id', (req, res) => {
@@ -492,6 +636,60 @@ r.delete('/tasks/:id', (req, res) => {
     audit(req.actor, 'delete', 'task', row.id, row.title);
   });
   res.json({ ok: true });
+});
+
+// ---------- reconcile hints（Phase 3 中置信度确认/忽略） ----------
+r.post('/reconcile-hints/:id/confirm', (req, res) => {
+  const hintId = Number(req.params.id);
+  if (!Number.isInteger(hintId) || hintId <= 0) return res.status(400).json({ error: 'hint id 非法', code: 'hint_id_invalid' });
+  const hint = db.prepare('SELECT * FROM task_reconcile_hints WHERE id = ?').get(hintId);
+  if (!hint) return res.status(404).json({ error: '提示不存在', code: 'hint_not_found' });
+  if (hint.status !== 'pending') return res.status(409).json({ error: '该提示已处理', code: 'hint_decided' });
+  let task = null;
+  let dismissed_inbox = [];
+  let updatedHint = null;
+  withChangeContext({ actor: req.actor }, () => {
+    const currentTask = db.prepare('SELECT * FROM tasks WHERE id = ?').get(hint.task_id);
+    if (currentTask && currentTask.status === 'open') {
+      const result = updateTaskRecord({
+        taskId: hint.task_id,
+        payload: { status: 'done', skip_worklog: true },
+        actor: req.actor,
+        allowCrossCase: true,
+        settledBy: 'user',
+        settledReason: hint.reason,
+        settledSourceEntity: hint.source_entity,
+        settledSourceId: hint.source_id,
+      });
+      task = result.task;
+      dismissed_inbox = result.dismissed_inbox;
+    } else if (currentTask) {
+      task = taskView(currentTask.id);
+    }
+    db.prepare(
+      "UPDATE task_reconcile_hints SET status = 'confirmed', decided_at = datetime('now','+8 hours') WHERE id = ? AND status = 'pending'"
+    ).run(hintId);
+    updatedHint = db.prepare('SELECT * FROM task_reconcile_hints WHERE id = ?').get(hintId);
+    audit(req.actor, 'confirm-reconcile-hint', 'task', hint.task_id, hint.reason);
+  });
+  res.json({ ok: true, hint: updatedHint, task, dismissed_inbox });
+});
+
+r.post('/reconcile-hints/:id/dismiss', (req, res) => {
+  const hintId = Number(req.params.id);
+  if (!Number.isInteger(hintId) || hintId <= 0) return res.status(400).json({ error: 'hint id 非法', code: 'hint_id_invalid' });
+  const hint = db.prepare('SELECT * FROM task_reconcile_hints WHERE id = ?').get(hintId);
+  if (!hint) return res.status(404).json({ error: '提示不存在', code: 'hint_not_found' });
+  if (hint.status !== 'pending') return res.status(409).json({ error: '该提示已处理', code: 'hint_decided' });
+  let updatedHint = null;
+  withChangeContext({ actor: req.actor }, () => {
+    db.prepare(
+      "UPDATE task_reconcile_hints SET status = 'dismissed', decided_at = datetime('now','+8 hours') WHERE id = ? AND status = 'pending'"
+    ).run(hintId);
+    updatedHint = db.prepare('SELECT * FROM task_reconcile_hints WHERE id = ?').get(hintId);
+    audit(req.actor, 'dismiss-reconcile-hint', 'task', hint.task_id, hint.reason);
+  });
+  res.json({ ok: true, hint: updatedHint });
 });
 
 // ---------- worklog ----------
@@ -645,7 +843,13 @@ r.post('/quick', (req, res) => {
           note: b.text.trim(),
         },
       });
-      return res.json({ kind: 'hearing', row: result.row, derived: result.derived });
+      return res.json({
+        kind: 'hearing',
+        row: result.row,
+        derived: result.derived,
+        ...(result.stage_suggestion ? { stage_suggestion: result.stage_suggestion } : {}),
+        dismissed_inbox: result.dismissed_inbox,
+      });
     } catch (error) {
       return responseError(res, error);
     }

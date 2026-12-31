@@ -108,7 +108,7 @@ async function bootAndPreflight(mode, { pluginPatch = '', onReady, scope = 'case
 }
 
 const projectTools = await bootAndPreflight('project');
-for (const name of ['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'skill', 'todo_write', 'anqi_worklog_add']) {
+for (const name of ['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'skill', 'todo_write', 'anqi_worklog_add', 'anqi_task_update', 'anqi_inbox_dismiss']) {
   assert.ok(projectTools.has(name), `project 档缺少案件项目工具 ${name}`);
 }
 for (const name of ['bash', 'web_search', 'subagent', 'workflow', 'ralph']) {
@@ -127,7 +127,7 @@ for (const name of [
 console.log('agent runtime composition tests: project/full real boot + scoped tools + trusted skill passed');
 
 const globalTools = await bootAndPreflight('full', { scope: 'global' });
-for (const name of ['anqi_case_resolve', 'anqi_case_select', 'anqi_case_get', 'anqi_worklog_add', 'anqi_task_add', 'anqi_event_add', 'anqi_contact_upsert', 'anqi_fact_add', 'anqi_deadline_add', 'anqi_inbox_propose', 'ask_user_question', 'skill', 'todo_write']) {
+for (const name of ['anqi_case_resolve', 'anqi_case_select', 'anqi_case_get', 'anqi_worklog_add', 'anqi_task_add', 'anqi_task_update', 'anqi_event_add', 'anqi_contact_upsert', 'anqi_fact_add', 'anqi_deadline_add', 'anqi_inbox_propose', 'anqi_inbox_dismiss', 'ask_user_question', 'skill', 'todo_write']) {
   assert.ok(globalTools.has(name), `global scope 缺少工具 ${name}`);
 }
 for (const name of ['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'web_search', 'subagent']) {

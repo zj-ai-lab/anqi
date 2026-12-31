@@ -139,6 +139,41 @@ if (saveBtn) {
   });
 }
 
+/* ── 智能联动设置（Phase 3：语义自动核销 + 阶段重评） ── */
+const autoLinkageSave = $('auto-linkage-save');
+const autoReconcileEl = $('auto-reconcile-enabled');
+const autoStageReevalEl = $('auto-stage-reeval-enabled');
+const autoLinkageStatus = $('auto-linkage-status');
+if (autoLinkageSave && autoReconcileEl && autoStageReevalEl) {
+  api('/settings').then((s) => {
+    autoReconcileEl.checked = s.auto_reconcile_enabled !== 'false';
+    autoStageReevalEl.checked = s.auto_stage_reeval_enabled !== 'false';
+    if (autoLinkageStatus) {
+      autoLinkageStatus.textContent = s.auto_llm_available ? '已就绪' : '未配置模型密钥（仅保留确定性联动）';
+    }
+  }).catch(() => {});
+  autoLinkageSave.addEventListener('click', async () => {
+    autoLinkageSave.disabled = true;
+    try {
+      const s = await api('/settings', {
+        method: 'PUT',
+        body: {
+          auto_reconcile_enabled: autoReconcileEl.checked,
+          auto_stage_reeval_enabled: autoStageReevalEl.checked,
+        },
+      });
+      if (autoLinkageStatus) {
+        autoLinkageStatus.textContent = s.auto_llm_available ? '已就绪' : '未配置模型密钥（仅保留确定性联动）';
+      }
+      toast('联动设置已保存');
+    } catch (e) {
+      toast('保存失败：' + (e.message || e));
+    } finally {
+      autoLinkageSave.disabled = false;
+    }
+  });
+}
+
 /* ── AI 助理（DSH sidecar）：enabled 开关 + provider/baseURL/model/apiKey 易用性改造 ──
    白名单/格式/协议/保留名/SSRF 校验的权威在 src/agent/config.js +
    src/routes/settings.js 的 agent_* PUT 分支、src/routes/agent.js 的
