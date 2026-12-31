@@ -232,7 +232,7 @@ curl -fsS "http://127.0.0.1:$PORT/api/fees/overview" | grep -q '"net_retained"'
 curl -fsS "http://127.0.0.1:$PORT/api/fees/overview" | grep -q '"share_payable"'
 # 联动出的 2500 应付进全局 share_payable，且挂在那笔 fee item 上
 curl -fsS "http://127.0.0.1:$PORT/api/fees/overview" | grep -q '"shares":\[{'
-curl -fsS "http://127.0.0.1:$PORT/api/fees/overview" | node -e "process.stdin.on('data',d=>{const o=JSON.parse(d),c=o.cases.find(x=>x.case_id===Number(process.argv[1]));if(o.totals.net_retained!==o.totals.paid-o.totals.share_payable+o.totals.share_receivable)throw Error('全局总账未计入分成');if(!c||c.net_retained!==c.paid-c.shares.payable+c.shares.receivable)throw Error('案件净额未计入分成')})" "$CID"
+curl -fsS "http://127.0.0.1:$PORT/api/fees/overview" | node -e "const d=require('fs').readFileSync(0,'utf8'),o=JSON.parse(d),c=o.cases.find(x=>x.case_id===Number(process.argv[1]));if(o.totals.net_retained!==o.totals.paid-o.totals.share_payable+o.totals.share_receivable)throw Error('全局总账未计入分成');if(!c||c.net_retained!==c.paid-c.shares.payable+c.shares.receivable)throw Error('案件净额未计入分成')" "$CID"
 # ── 手动挂账 ── 给既有 share 挂款（同案 fee_item）成功
 SID2=$(curl -fsS -X POST "http://127.0.0.1:$PORT/api/shares" -H 'Content-Type: application/json' \
   -d "{\"case_id\":$CID,\"direction\":\"payable\",\"counterpart\":\"王五\",\"amount\":300,\"due_month\":\"2026-02\",\"note\":\"历史特殊分成\"}" | node -e "process.stdin.on('data',d=>console.log(JSON.parse(d).id))")
@@ -259,9 +259,9 @@ FLAT_RC=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT
 # ── 1.5.1 应收可先记暂定比例，但只形成约定，不提前造金额台账或进入 payable plan ──
 AGRR=$(curl -fsS -X POST "http://127.0.0.1:$PORT/api/cases/$CID/share-agreements" -H 'Content-Type: application/json' \
   -d '{"direction":"receivable","counterpart":"刘律师","note":"暂按30%记录，扣税与律所费用待确定","settlement_term":"对方收到律师费当月","effective_on":"2026-01-01","label":"暂定三成","change_note":"先记录暂定比例","is_provisional":true,"pending_deductions":"税费、律所费用","result_kind":"rate","result_basis":"gross","result_rate_bps":3000,"deductions":[]}' | node -e "process.stdin.on('data',d=>console.log(JSON.parse(d).id))")
-curl -fsS "http://127.0.0.1:$PORT/api/cases/$CID/shares" | node -e "process.stdin.on('data',d=>{const o=JSON.parse(d);const a=o.agreements.find(x=>x.id===Number(process.argv[1]));if(!a||a.direction!=='receivable'||a.latest_revision.result_rate_bps!==3000||a.latest_revision.is_provisional!==1||a.latest_revision.money_view.pending_deductions!=='税费、律所费用'||a.settlement_term!=='对方收到律师费当月'||o.items.some(s=>s.agreement_id===a.id))process.exit(1)})" "$AGRR"
-curl -fsS "http://127.0.0.1:$PORT/api/fees/$FID/share-plans" | node -e "process.stdin.on('data',d=>{const o=JSON.parse(d);if(o.agreements.some(a=>a.direction==='receivable'))process.exit(1)})"
-curl -fsS "http://127.0.0.1:$PORT/api/shares/overview" | node -e "process.stdin.on('data',d=>{const o=JSON.parse(d);const a=o.agreements.find(x=>x.id===Number(process.argv[1]));if(!a||a.direction!=='receivable'||o.items.some(s=>s.agreement_id===a.id))process.exit(1)})" "$AGRR"
+curl -fsS "http://127.0.0.1:$PORT/api/cases/$CID/shares" | node -e "const d=require('fs').readFileSync(0,'utf8'),o=JSON.parse(d);const a=o.agreements.find(x=>x.id===Number(process.argv[1]));if(!a||a.direction!=='receivable'||a.latest_revision.result_rate_bps!==3000||a.latest_revision.is_provisional!==1||a.latest_revision.money_view.pending_deductions!=='税费、律所费用'||a.settlement_term!=='对方收到律师费当月'||o.items.some(s=>s.agreement_id===a.id))process.exit(1)" "$AGRR"
+curl -fsS "http://127.0.0.1:$PORT/api/fees/$FID/share-plans" | node -e "const d=require('fs').readFileSync(0,'utf8'),o=JSON.parse(d);if(o.agreements.some(a=>a.direction==='receivable'))process.exit(1)"
+curl -fsS "http://127.0.0.1:$PORT/api/shares/overview" | node -e "const d=require('fs').readFileSync(0,'utf8'),o=JSON.parse(d);const a=o.agreements.find(x=>x.id===Number(process.argv[1]));if(!a||a.direction!=='receivable'||o.items.some(s=>s.agreement_id===a.id))process.exit(1)" "$AGRR"
 # 跨案挂款被拒（另建一案，拿它的 fee_item 往本案 share 挂 → 400）
 CID2=$(curl -fsS -X POST "http://127.0.0.1:$PORT/api/cases" -H 'Content-Type: application/json' \
   -d '{"name":"跨案（赵六）","procedure":"一审","client":"赵六"}' | node -e "process.stdin.on('data',d=>console.log(JSON.parse(d).id))")
@@ -273,7 +273,7 @@ curl -fsS -X POST "http://127.0.0.1:$PORT/api/shares" -H 'Content-Type: applicat
   -d '{"direction":"receivable","counterpart":"外部李四","amount":777,"external_case":"李四律师·某案"}' >/dev/null
 curl -fsS "http://127.0.0.1:$PORT/api/fees/overview" | grep -q '"share_receivable":777'
 # （可选强约束：外部案 case_id=NULL，不应在任何 cases[].shares.receivable 里——用 node 断言）
-curl -fsS "http://127.0.0.1:$PORT/api/fees/overview" | node -e "process.stdin.on('data',d=>{const o=JSON.parse(d);const leak=o.cases.some(c=>c.shares.receivable>=777);if(leak){console.error('外部应收泄漏进面板');process.exit(1)}console.log('  外部应收仅进全局 ✓')})"
+curl -fsS "http://127.0.0.1:$PORT/api/fees/overview" | node -e "const d=require('fs').readFileSync(0,'utf8'),o=JSON.parse(d);const leak=o.cases.some(c=>c.shares.receivable>=777);if(leak){console.error('外部应收泄漏进面板');process.exit(1)}console.log('  外部应收仅进全局 ✓')"
 # ── 1.3.1 历史分成修复：真 HTTP 认领/保留/作废 + 409 + is_void 全链过滤 ──
 RCID=$(curl -fsS -X POST "http://127.0.0.1:$PORT/api/cases" -H 'Content-Type: application/json' \
   -d '{"name":"修复测试案（张三）","procedure":"一审","client":"张三"}' | node -e "process.stdin.on('data',d=>console.log(JSON.parse(d).id))")
