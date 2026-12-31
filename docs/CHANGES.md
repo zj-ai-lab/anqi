@@ -8,6 +8,7 @@
 
 | 版本 | 日期 | 要点 |
 |---|---|---|
+| **2.13.0** | 2026-12-31 | 案件状态全链路联动（阶段 / 状态 / 事件 / 期限 / 款项 / 待办自动收起过时建议与残留待办批量核销）；统一案件快照、跨来源建议去重与 AI 助理核销/收起工具；工作日志与事件语义自动核销（高把握自动核销可一键撤销、中把握行内确认）与阶段切换防抖重评，经 SSE 实时刷新；依赖安全补丁与 `unpdf` 2.2.3；migration 034–035。 |
 | **2.12.13** | 2026-12-15 | 玻璃皮肤（液态玻璃 + 六套主题主图 + 团子助手，默认仍跟随系统）；多标签页 SSE 占满连接导致第 7 页起卡死的修复；给外部 Agent 的 `cli/anqi`（JSON、写操作默认预演）；check 未指定 DB_PATH 的步骤统一落到临时库。 |
 | **2.12.12** | 2026-12-08 | 案件台账只读导出 Markdown（单案 / 全部）；与案件页同源分区与排除项；无 migration。 |
 | **2.12.11** | 2026-12-08 | 通讯录编辑弹层四个字段恢复为文本框（备注多行）；新增结案日 `closed_on`，统计改按结案日；升级回填已结案件结案日；migration 033，无新环境变量。 |
@@ -220,6 +221,14 @@
 - 词表缺失或格式不对时 `dsh-anqi` 拒绝加载、preset 挂载失败，不静默退回无枚举的自由字符串。工具集合、技能与 preflight 契约不变；每次模型请求的工具定义约增加 5KB。
 - 测试：`test-agent-direct-tools.js`（两个 scope 的枚举 = 词表、说明含每个 `id=中文`、非法值不发请求、注入缺失/损坏拒绝加载）、`test-agent-supervisor.js`（两种 worker 注入同一份词表）、`test-agent-runtime-composition.js`（真实 DSH 缺词表即挂载失败）、`test-agent-global-internal-http.js`（服务端仍拒绝词表外 type 且不落库）。
 - 真模型复测（DeepSeek，隔离临时库、虚构案件）：总入口一句「今天在测试人民法院领了张三诉李四案的一审判决书」首次调用即选 `judgment_served`，引擎派生上诉期；「下周三去测试人民法院领判决」按将来的事记成待办，没有试错事件类型。
+
+## 2.13.0 — 案件状态全链路联动、语义自动核销与阶段重评
+
+- 确定性状态联动（migration 034）：案件阶段推进、结案 / 搁置、程序事件录入、期限结清、款项收讫 / 作废及待办完成时，系统自动收起不再适用的收件箱建议（标记 `closed_by='system'`，不污染人工拒绝记忆，支持一键重开）；阶段切换与款项 / 期限结清后弹出关联残留待办批量核销；补齐二审、再审、仲裁、非诉及全部行政程序的阶段模板待办；今日看板隐藏已结 / 搁置案件的待办与建议。
+- 统一案件快照与 AI 助理闭环：周检（`/internal/cases/byname/:name`）与 AI 助理（`/internal/agent-case-view`）共用统一快照（近 30 条日志加更早里程碑摘要、合并周检与助理建议记忆、待裁决收件箱与不含金额公式的进度摘要）；跨来源去重拦截已在办、本阶段已完成及同标题待裁决建议；AI 助理新增待办更新（`anqi_task_update`）与收起过时建议（`anqi_inbox_dismiss`）工具，抽屉内支持一键撤销。
+- 语义自动核销与阶段跃迁防抖重评（migration 035）：记录自由文本工作日志或程序事件后，在配置了模型密钥且开启联动开关时后台比对本案未结待办与待裁决建议（仅发程序、阶段、待办标题与进展摘要，不含当事人、案号、联系人或费用金额公式，绝不算期限）。高把握匹配自动核销待办（不重复造日志，案件页展示「AI 已自动核销」区支持一键撤销）并收起已落实建议；中把握匹配写入确认提示，在案件页与今日看板待办下方提供「确认完成 / 忽略」。阶段切换后经短防抖重评下一步动作并送入收件箱；复用 `/api/notifications/stream` 推送 `linkage` 事件实时刷新页面；用户中心新增「智能联动」开关面板。新增可选环境变量 `ANJIAN_DISABLE_AUTO_LLM=1`（完全关闭后台自动模型调用）与 `ANJIAN_STAGE_REEVAL_DEBOUNCE_MS`。
+- 依赖与测试：升级多处安全补丁（根锁文件 `minimatch`、`axios`、`http-cache-semantics`、`body-parser`、`ws`、`cross-spawn`、`fast-uri`、`js-yaml` 与 runtime 锁文件 `@hono/node-server`、`hono`、`ws`、`semver`、`js-yaml`）；`unpdf` 升至 `2.2.3` 并兼容 PDF.js v6 的 `cleanup()` 释放；修复 `tools/check.sh` 冒烟中大 JSON 响应在 16KB 管道分片下偶发截断。新增回归 `tools/test-migration-034.js`、`tools/test-case-linkage-http.js`、`tools/test-case-snapshot-and-agent-loop.js`、`tools/test-migration-035.js`、`tools/test-semantic-reconciler.js`（`npm run check` 共 117 项）。
+- 升级注意：含 migration 034 与 035（`user_version` 33 → 35），升级前请先备份数据库；回退旧版本时需同步恢复升级前备份。
 
 ## 2.12.13 — 玻璃皮肤、多标签页卡死修复、外部 Agent CLI
 
