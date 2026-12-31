@@ -4114,3 +4114,86 @@ body.agent-docked .topnav { margin-right: calc(-1 * min(var(--w-right), 100vw));
   .topnav { gap: 6px; }
   .topnav .brand b { display: none; }
 }
+
+/* Phase 3：中置信度语义提示与 AI 自动核销可撤销区 */
+.todo-item-wrap {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--line);
+}
+.todo-item-wrap > .todo-row {
+  border-bottom: none;
+}
+.todo-hint-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 9px 40px;
+  background: color-mix(in srgb, var(--amber, #9a6700) 9%, transparent);
+  border-top: 1px dashed color-mix(in srgb, var(--amber, #9a6700) 35%, transparent);
+  font: 450 12.5px/1.5 var(--sans);
+}
+.todo-hint-reason {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--ink);
+  word-break: break-word;
+}
+.todo-hint-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.ai-settled-box {
+  border-top: 1px solid var(--line);
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--surface-solid, transparent) 50%, transparent);
+}
+.ai-settled-box[hidden] {
+  display: none !important;
+}
+.ai-settled-head {
+  font: 600 12px/1.4 var(--sans);
+  color: var(--meta);
+  margin-bottom: 6px;
+}
+.ai-settled-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px dashed var(--line);
+}
+.ai-settled-row:first-of-type {
+  border-top: none;
+}
+.ai-settled-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.ai-settled-title {
+  color: var(--ink);
+  text-decoration: line-through;
+  text-decoration-color: var(--faint);
+  font-size: 13px;
+}
+.ai-settled-reason {
+  color: var(--meta);
+  font-size: 12px;
+}
+@media (max-width: 640px) {
+  .todo-hint-row {
+    padding-left: 12px;
+  }
+  .todo-hint-actions {
+    margin-left: 0;
+  }
+}

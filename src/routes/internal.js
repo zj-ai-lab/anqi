@@ -100,6 +100,8 @@ function runAgentDirectWrite({ kind, caseId, payload, actor, sessionId }) {
       actor,
       worklogCreatedBy: 'ai',
       allowCrossCase: false,
+      settledBy: 'ai',
+      settledReason: 'AI 助理核销',
     });
     item = result.task;
     created = false;

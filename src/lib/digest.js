@@ -103,6 +103,17 @@ export function buildDigest(caseId = null) {
     )
     .all();
 
+  const reconcileHints = db
+    .prepare(
+      `SELECT h.*, t.title AS task_title, c.name AS case_name
+         FROM task_reconcile_hints h
+         JOIN tasks t ON t.id = h.task_id
+         JOIN cases c ON c.id = h.case_id
+        WHERE h.status = 'pending' AND t.status = 'open' AND c.status = 'active'
+        ORDER BY h.id DESC`
+    )
+    .all();
+
   // 💰 待收款：有到期日且 30 日内（或已逾期）的未收款项
   const feesDue = db
     .prepare(
@@ -164,6 +175,7 @@ export function buildDigest(caseId = null) {
     today_tasks: todayTasks,     // ✅ 今日计划（plan_date 到期或 due 临近的待办）
     week_tasks: weekTasks,       // ✅ 本周待办（今日 < effective ≤ today+7，与今日互斥）
     all_tasks: allOpenTasks,     // ✅ 全部未结待办（兜底，含无日期「未排期」项）
+    reconcile_hints: reconcileHints, // 疑似已完成待办确认提示（Phase 3）
     fees_due: feesDue,           // 💰 待收款（有到期日、30 日内或逾期）
     shares_pending: sharesPending, // 🤝 待分成（本月+逾期）
   };
@@ -191,6 +203,7 @@ export function buildDigest(caseId = null) {
     today_tasks: byCaseId(full.today_tasks),
     week_tasks: byCaseId(full.week_tasks),
     all_tasks: byCaseId(full.all_tasks),
+    reconcile_hints: byCaseId(full.reconcile_hints),
     fees_due: byCaseId(full.fees_due),
     shares_pending: byCaseId(full.shares_pending),
   };

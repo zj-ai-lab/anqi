@@ -16,6 +16,7 @@ import {
 import { decryptSecret, encryptSecret, maskSecret, resolveMasterKey } from '../lib/secret-box.js';
 import { resolveReminderSettings } from '../lib/reminder-plan.js';
 import { settingsEvents } from '../lib/settings-events.js';
+import { semanticReconciler } from '../lib/semantic-reconciler.js';
 
 // agent_api_key 明文入参的长度上限——纯粹是防御式的 DoS/误用兜底（真实
 // API key 从没见过超过几百字符的），不是安全边界本身：加密/落库对任意长度
@@ -72,6 +73,7 @@ export function createSettingsRouter(supervisor) {
     'remind_enabled', 'remind_hearing_eve_time', 'remind_hearing_day_time',
     'remind_deadline_days_before', 'remind_deadline_time', 'remind_task_minutes_before',
     'im_wecom_enabled', 'im_wecom_bot_id', 'im_wecom_remind_mode',
+    'auto_reconcile_enabled', 'auto_stage_reeval_enabled',
   ];
   // 存储层键名（settings 表里真实的行名）——GET 响应要把其中的
   // agent_api_key_encrypted 过滤掉，绝不把密文原样吐给前端（虽然密文不是
@@ -262,6 +264,19 @@ export function createSettingsRouter(supervisor) {
     return { ok: true, values };
   }
 
+  function validateAutoLinkageFields(body) {
+    const values = {};
+    for (const key of ['auto_reconcile_enabled', 'auto_stage_reeval_enabled']) {
+      if (!Object.hasOwn(body, key)) continue;
+      const v = body[key];
+      if (!['true', 'false', true, false].includes(v)) {
+        return { ok: false, error: `${key} 必须是布尔值或 'true'/'false'` };
+      }
+      values[key] = v === false || v === 'false' ? 'false' : 'true';
+    }
+    return { ok: true, values };
+  }
+
   // GET/PUT /api/settings 共用的响应体构造：
   //   - settings 表的原始行原样带出（六个人工字段 + agent_enabled/provider/
   //     capabilityMode/baseURL/model/apiKeyEnv/pluginPatch 等白名单字段），但把 agent_api_key_encrypted
@@ -298,6 +313,9 @@ export function createSettingsRouter(supervisor) {
       if (envBot) view.im_wecom_bot_id = envBot;
     }
     Object.assign(view, resolveReminderSettings(rows));
+    if (!Object.hasOwn(view, 'auto_reconcile_enabled')) view.auto_reconcile_enabled = 'true';
+    if (!Object.hasOwn(view, 'auto_stage_reeval_enabled')) view.auto_stage_reeval_enabled = 'true';
+    view.auto_llm_available = semanticReconciler.isAutoLlmAvailable();
     return view;
   }
 
@@ -331,6 +349,13 @@ export function createSettingsRouter(supervisor) {
       if (!validated.ok) return res.status(400).json({ error: validated.error });
       imValues = validated.values;
     }
+    const touchesAutoLinkageKey = ['auto_reconcile_enabled', 'auto_stage_reeval_enabled'].some((key) => Object.hasOwn(body, key));
+    let autoLinkageValues = {};
+    if (touchesAutoLinkageKey) {
+      const validated = validateAutoLinkageFields(body);
+      if (!validated.ok) return res.status(400).json({ error: validated.error });
+      autoLinkageValues = validated.values;
+    }
 
     const upsert = db.prepare(
       'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
@@ -339,11 +364,13 @@ export function createSettingsRouter(supervisor) {
       ...ALLOWED
         .filter((k) => Object.prototype.hasOwnProperty.call(body, k))
         .filter((k) => !k.startsWith('remind_'))
+        .filter((k) => !k.startsWith('auto_'))
         .filter((k) => k !== IM_SECRET_KEY)
         .map((k) => [k, String(body[k] ?? '')]),
       ...Object.entries(reminderValues),
       ...Object.entries(agentValues),
       ...Object.entries(imValues),
+      ...Object.entries(autoLinkageValues),
     ];
     const runtimeRestartKeys = new Set([
       AGENT_SETTINGS_KEYS.capabilityMode,

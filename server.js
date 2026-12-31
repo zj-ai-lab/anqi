@@ -31,6 +31,7 @@ import { createImHub } from './src/lib/im/hub.js';
 import { createImRouter } from './src/routes/im.js';
 import { registerChannel } from './src/lib/reminder-channels/index.js';
 import { createWecomChannel } from './src/lib/reminder-channels/wecom.js';
+import { semanticReconciler } from './src/lib/semantic-reconciler.js';
 
 const startupConfig = resolveStartupConfig(process.env);
 
@@ -84,7 +85,7 @@ const reminderWorker = createReminderWorker({
 const imHub = createImHub({ supervisor: agentSupervisor, env: process.env });
 registerChannel(createWecomChannel({ hub: imHub }));
 const imRouter = createImRouter(imHub);
-const remindersRouter = createRemindersRouter(reminderWorker);
+const remindersRouter = createRemindersRouter(reminderWorker, undefined, semanticReconciler.events);
 
 app.use('/api', authRouter); // /api/login /api/logout（自带限速，不过会话门）
 app.use(
@@ -163,6 +164,11 @@ async function gracefulShutdown(signal) {
     timer = setTimeout(() => { timedOut = true; resolve(); }, STOP_ALL_TIMEOUT_MS);
     timer.unref?.();
   });
+  try {
+    semanticReconciler.stop();
+  } catch (error) {
+    console.error('semantic reconciler stop failed during shutdown:', error.message);
+  }
   try {
     await reminderWorker.stop();
   } catch (error) {

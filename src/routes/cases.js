@@ -23,6 +23,7 @@ import { criminalFieldKeys, validateCriminalFields } from '../lib/case-fields.js
 import { missingConditions, conditionChangePreview, reconcileConditions, RULES, recomputeForDeadline, enrichDeadlineRow } from '../lib/engine.js';
 import { computeElapsed } from '../lib/elapsed.js';
 import { onCaseStageChanged, onCaseStatusChanged } from '../lib/case-linkage.js';
+import { semanticReconciler } from '../lib/semantic-reconciler.js';
 import {
   contentDisposition,
   exportFilename,
@@ -514,6 +515,13 @@ r.get('/cases/:id', (req, res) => {
     elapsed: computeElapsed(c, process.env.NODE_ENV === 'test' && isDate(req.query.today) ? req.query.today : todayCN()),
     deadlines: db.prepare('SELECT * FROM deadlines WHERE case_id = ? ORDER BY due_on ASC').all(c.id).map(enrichDeadlineRow),
     tasks: db.prepare("SELECT * FROM tasks WHERE case_id = ? ORDER BY status = 'open' DESC, COALESCE(NULLIF(due_on,''), NULLIF(plan_date,''), '9999')").all(c.id),
+    reconcile_hints: db.prepare(
+      `SELECT h.*
+         FROM task_reconcile_hints h
+         JOIN tasks t ON t.id = h.task_id
+        WHERE h.case_id = ? AND h.status = 'pending' AND t.status = 'open'
+        ORDER BY h.id DESC`
+    ).all(c.id),
     worklog: db.prepare('SELECT * FROM worklog WHERE case_id = ? ORDER BY worked_on DESC, id DESC').all(c.id),
     attachments: db.prepare('SELECT * FROM attachments WHERE case_id = ? ORDER BY id DESC').all(c.id),
     contacts: db.prepare('SELECT * FROM contacts WHERE case_id = ? ORDER BY id').all(c.id),
@@ -651,12 +659,21 @@ r.patch('/cases/:id', (req, res) => {
   });
   if (nameConflict) return res.status(409).json({ error: '同名案件已存在' });
 
+  const updatedCase = db.prepare('SELECT * FROM cases WHERE id = ?').get(c.id);
+  if (stageChanged && updatedCase?.status === 'active') {
+    semanticReconciler.scheduleStageReeval({
+      caseId: c.id,
+      oldStage: c.stage,
+      newStage: b.stage,
+    });
+  }
+
   const dismissed_inbox = [
     ...(stageLinkage?.dismissed_inbox || []),
     ...(statusLinkage?.dismissed_inbox || []),
   ];
   res.json({
-    ...db.prepare('SELECT * FROM cases WHERE id = ?').get(c.id),
+    ...updatedCase,
     templated,
     stage_change_log: stageChangeLog,
     reconciled,

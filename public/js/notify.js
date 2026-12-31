@@ -61,6 +61,17 @@ export function mountNotifications(nav) {
       api(`/notifications/${row.id}/ack`, { method: 'POST' }).catch(() => {});
     }
     refresh();
+  }, (payload) => {
+    document.dispatchEvent(new CustomEvent('anjian:changed', { detail: payload }));
+    if (document.visibilityState === 'visible') {
+      if (payload?.kind === 'reconcile') {
+        if (payload.auto_settled_ids?.length) toast(`AI 已核销 ${payload.auto_settled_ids.length} 条待办（可撤销）`);
+        else if (payload.hint_task_ids?.length) toast(`AI 发现 ${payload.hint_task_ids.length} 条待办疑似已完成`);
+        else if (payload.dismissed_inbox_ids?.length) toast(`AI 已自动收起 ${payload.dismissed_inbox_ids.length} 条已落实建议`);
+      } else if (payload?.kind === 'stage_reeval') {
+        toast(`已为「${payload.stage}」生成新建议，请到收件箱裁决`);
+      }
+    }
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 }
@@ -69,13 +80,21 @@ export function mountNotifications(nav) {
 // 原因：HTTP/1.1 下浏览器对同一网址最多开 6 条连接；每页各挂一条 SSE，开到第 7 个页面就会一直转圈
 // （2026-12-15 实测复现）。做法：Web Locks 选出一个「领头页」持有 EventSource，收到提醒后经
 // BroadcastChannel 转告其他页；领头页关闭时锁自动释放，由下一个页面接手。不支持这两个 API 的环境照旧每页一条。
-function openReminderStream(onReminder) {
+function openReminderStream(onReminder, onLinkage) {
   if (!window.EventSource) return;
-  const listen = (stream, channel) => stream.addEventListener('reminder', (event) => {
-    const row = JSON.parse(event.data);
-    onReminder(row, true);
-    channel?.postMessage({ type: 'reminder', row });
-  });
+  const listen = (stream, channel) => {
+    stream.addEventListener('reminder', (event) => {
+      const row = JSON.parse(event.data);
+      onReminder(row, true);
+      channel?.postMessage({ type: 'reminder', row });
+    });
+    stream.addEventListener('linkage', (event) => {
+      let payload = null;
+      try { payload = JSON.parse(event.data); } catch { return; }
+      if (onLinkage) onLinkage(payload, true);
+      channel?.postMessage({ type: 'linkage', payload });
+    });
+  };
   if (!navigator.locks || !window.BroadcastChannel) {
     listen(new EventSource('/api/notifications/stream'));
     return;
@@ -83,6 +102,7 @@ function openReminderStream(onReminder) {
   const channel = new BroadcastChannel('anjian-notify');
   channel.addEventListener('message', (event) => {
     if (event.data?.type === 'reminder') onReminder(event.data.row, false);
+    if (event.data?.type === 'linkage' && onLinkage) onLinkage(event.data.payload, false);
   });
   // 回调返回一个永不 resolve 的 Promise = 本页存活期间一直持锁；页面关闭/刷新时浏览器自动释放
   navigator.locks.request('anjian-notify-stream', () => new Promise(() => {

@@ -166,6 +166,33 @@
       </div>
     </div>
 
+    <!-- ═════ 智能联动（Phase 3：语义对账 + 阶段重评） ═════ -->
+    <div class="panel" aria-label="智能联动">
+      <div class="p-head">
+        <h2 class="p-title">智能联动</h2>
+        <span class="p-meta" id="auto-linkage-status">读取中</span>
+      </div>
+      <div class="panel-body">
+        <label class="settings-row" style="cursor:pointer">
+          <div>
+            <div class="label">日志 / 事件自动核销待办</div>
+            <div class="desc">记工作日志或程序事件后，语义高度确定时自动核销待办（可一键撤销）并收起过时建议；中等确定度仅在待办下方提示确认。只发送程序/阶段/待办标题与进展摘要，不含当事人与金额</div>
+          </div>
+          <input type="checkbox" id="auto-reconcile-enabled" aria-label="日志 / 事件自动核销待办">
+        </label>
+        <label class="settings-row" style="cursor:pointer">
+          <div>
+            <div class="label">阶段切换后自动重评下一步</div>
+            <div class="desc">案件阶段推进并铺设模板待办后，短延迟自动判断是否还缺一条新阶段建议并送入收件箱（绝不算期限）</div>
+          </div>
+          <input type="checkbox" id="auto-stage-reeval-enabled" aria-label="阶段切换后自动重评下一步">
+        </label>
+        <div class="formrow">
+          <button class="btn primary" type="button" id="auto-linkage-save">保存联动设置</button>
+        </div>
+      </div>
+    </div>
+
     <!-- ═════ AI 助理（DSH sidecar：案件页对话式助理，默认关闭） ═════ -->
     <div class="panel" aria-label="AI 助理">
       <div class="p-head">

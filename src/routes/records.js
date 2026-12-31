@@ -8,6 +8,7 @@ import { isEventType } from '../lib/vocab.js';
 import { deriveForEvent, recalcPreview, applyRecalc, recomputeForDeadline, hasManualParams, enrichDeadlineRow } from '../lib/engine.js';
 import { suggestPrecondition, PRECONDITION_SUGGESTION_REASON } from '../lib/precondition-suggest.js';
 import { onEventCreated, onDeadlineSettled, onTaskSettled } from '../lib/case-linkage.js';
+import { semanticReconciler } from '../lib/semantic-reconciler.js';
 import { parseQuick, llmReady } from '../lib/llm.js';
 import { normalizeDate, normalizeTime } from '../lib/cn-datetime.js';
 import {
@@ -51,7 +52,7 @@ function taskView(id) {
 
 const FILES_ROOT = process.env.ANJIAN_FILES_ROOT || '';
 
-export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 'manual' }) {
+export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 'manual', skipReconcile = false }) {
   const c = caseForWrite(caseId);
   const b = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
   if (!isEventType(b.type)) throw recordError('type 非法（见 /api/meta 词表）');
@@ -62,7 +63,7 @@ export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 
   const normalizedCreatedBy = ['manual', 'llm', 'import'].includes(createdBy) ? createdBy : 'manual';
   // 身份上下文与业务写同事务（024）：事件、引擎派生出的期限/待办一起记到同一个 actor 名下。
   // 本函数被 HTTP 路由与 agent 直写共用，包在这里两边都覆盖，不必各自记得包一次。
-  return withChangeContext({ actor }, () => {
+  const result = withChangeContext({ actor }, () => {
     const info = db.prepare(
       `INSERT INTO events (case_id, type, occurred_on, occurred_time, location, service_method, instrument, note, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -78,6 +79,8 @@ export function createEventRecord({ caseId, payload, actor = 'web', createdBy = 
     const { stage_suggestion, dismissed_inbox } = onEventCreated({ event: row, caseRow, derived, actor });
     return { row, derived, precondition_suggestion, stage_suggestion, dismissed_inbox };
   });
+  if (!skipReconcile) semanticReconciler.scheduleEventReconcile(result.row);
+  return result;
 }
 
 export function createDeadlineRecord({
@@ -149,7 +152,7 @@ export function createTaskRecord({ caseId = null, payload, actor = 'web', origin
   });
 }
 
-export function createWorklogRecord({ caseId = null, payload, actor = 'web', createdBy = 'manual' }) {
+export function createWorklogRecord({ caseId = null, payload, actor = 'web', createdBy = 'manual', skipReconcile = false }) {
   const b = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
   const content = String(b.content ?? '').trim();
   if (!content) throw recordError('content 必填');
@@ -158,7 +161,7 @@ export function createWorklogRecord({ caseId = null, payload, actor = 'web', cre
   const normalizedCaseId = caseId === null || caseId === undefined || caseId === '' ? null : Number(caseId);
   if (normalizedCaseId !== null) caseForWrite(normalizedCaseId);
   const normalizedCreatedBy = ['manual', 'ai', 'import'].includes(createdBy) ? createdBy : 'manual';
-  return withChangeContext({ actor }, () => {
+  const row = withChangeContext({ actor }, () => {
     const info = db.prepare(
       'INSERT INTO worklog (case_id, worked_on, content, minutes, artifacts, created_by) VALUES (?, ?, ?, ?, ?, ?)'
     ).run(
@@ -169,6 +172,10 @@ export function createWorklogRecord({ caseId = null, payload, actor = 'web', cre
     audit(actor, 'create', 'worklog', info.lastInsertRowid, content.slice(0, 50));
     return db.prepare('SELECT * FROM worklog WHERE id = ?').get(info.lastInsertRowid);
   });
+  if (!skipReconcile && row.case_id != null) {
+    semanticReconciler.scheduleWorklogReconcile(row);
+  }
+  return row;
 }
 
 // ---------- events ----------
@@ -457,10 +464,12 @@ r.post('/tasks/batch-settle', (req, res) => {
         continue;
       }
       if (status === 'done') {
-        db.prepare("UPDATE tasks SET status = 'done', done_at = datetime('now','+8 hours') WHERE id = ? AND status = 'open'").run(id);
+        db.prepare("UPDATE tasks SET status = 'done', done_at = datetime('now','+8 hours'), settled_by = 'user', settled_reason = '', settled_source_entity = '', settled_source_id = NULL WHERE id = ? AND status = 'open'").run(id);
       } else {
-        db.prepare("UPDATE tasks SET status = 'dropped', done_at = '' WHERE id = ? AND status = 'open'").run(id);
+        db.prepare("UPDATE tasks SET status = 'dropped', done_at = '', settled_by = '', settled_reason = '', settled_source_entity = '', settled_source_id = NULL WHERE id = ? AND status = 'open'").run(id);
       }
+      db.prepare("UPDATE task_reconcile_hints SET status = ?, decided_at = datetime('now','+8 hours') WHERE task_id = ? AND status = 'pending'")
+        .run(status === 'done' ? 'confirmed' : 'dismissed', id);
       const updated = taskView(id);
       updated_ids.push(id);
       audit(req.actor, 'batch-settle', 'task', id, status);
@@ -470,6 +479,7 @@ r.post('/tasks/batch-settle', (req, res) => {
           payload: { worked_on: todayCN(), content: `完成待办：${updated.title}` },
           actor: req.actor,
           createdBy: 'manual',
+          skipReconcile: true,
         });
         completion_worklogs.push(log);
       }
@@ -487,6 +497,10 @@ export function updateTaskRecord({
   actor = 'web',
   worklogCreatedBy = 'manual',
   allowCrossCase = false,
+  settledBy = 'user',
+  settledReason = '',
+  settledSourceEntity = '',
+  settledSourceId = null,
 }) {
   const normalizedTaskId = Number(taskId);
   if (!Number.isInteger(normalizedTaskId) || normalizedTaskId <= 0) {
@@ -553,9 +567,19 @@ export function updateTaskRecord({
     const txSets = [...sets];
     const txArgs = [...args];
     const isCompleting = wantsDone && current.status !== 'done';
-    if (isCompleting) txSets.push("done_at = datetime('now','+8 hours')");
-    // 重新打开 / 撤销完成：离开 done 态即清完成时刻，免得「未结待办」带着旧的 done_at
-    if ('status' in b && b.status !== 'done' && current.status === 'done') txSets.push("done_at = ''");
+    if (isCompleting) {
+      const safeSettledBy = settledBy === 'ai' ? 'ai' : 'user';
+      const safeSourceEntity = ['worklog', 'event'].includes(settledSourceEntity) ? settledSourceEntity : '';
+      const safeSourceId = safeSourceEntity && Number.isInteger(Number(settledSourceId)) && Number(settledSourceId) > 0
+        ? Number(settledSourceId)
+        : null;
+      txSets.push("done_at = datetime('now','+8 hours')", 'settled_by = ?', 'settled_reason = ?', 'settled_source_entity = ?', 'settled_source_id = ?');
+      txArgs.push(safeSettledBy, String(settledReason || '').trim().slice(0, 120), safeSourceEntity, safeSourceId);
+    }
+    // 重新打开 / 撤销完成：离开 done 态即清完成时刻与 AI 核销溯源，免得「未结待办」带着旧的 done_at
+    if ('status' in b && b.status !== 'done' && current.status === 'done') {
+      txSets.push("done_at = ''", "settled_by = ''", "settled_reason = ''", "settled_source_entity = ''", 'settled_source_id = NULL');
+    }
     db.prepare(`UPDATE tasks SET ${txSets.join(', ')} WHERE id = ?`).run(...txArgs, row.id);
     updated = taskView(row.id);
     audit(actor, 'update', 'task', row.id, Object.keys(b).join(','));
@@ -566,7 +590,12 @@ export function updateTaskRecord({
         payload: { worked_on: todayCN(), content },
         actor,
         createdBy: worklogCreatedBy,
+        skipReconcile: true,
       });
+    }
+    if (current.status === 'open' && ['done', 'dropped'].includes(updated.status)) {
+      db.prepare("UPDATE task_reconcile_hints SET status = ?, decided_at = datetime('now','+8 hours') WHERE task_id = ? AND status = 'pending'")
+        .run(updated.status === 'done' ? 'confirmed' : 'dismissed', row.id);
     }
     if (current.status !== updated.status && ['done', 'dropped'].includes(updated.status)) {
       taskLinkage = onTaskSettled({ task: updated, newStatus: updated.status, actor });
@@ -607,6 +636,60 @@ r.delete('/tasks/:id', (req, res) => {
     audit(req.actor, 'delete', 'task', row.id, row.title);
   });
   res.json({ ok: true });
+});
+
+// ---------- reconcile hints（Phase 3 中置信度确认/忽略） ----------
+r.post('/reconcile-hints/:id/confirm', (req, res) => {
+  const hintId = Number(req.params.id);
+  if (!Number.isInteger(hintId) || hintId <= 0) return res.status(400).json({ error: 'hint id 非法', code: 'hint_id_invalid' });
+  const hint = db.prepare('SELECT * FROM task_reconcile_hints WHERE id = ?').get(hintId);
+  if (!hint) return res.status(404).json({ error: '提示不存在', code: 'hint_not_found' });
+  if (hint.status !== 'pending') return res.status(409).json({ error: '该提示已处理', code: 'hint_decided' });
+  let task = null;
+  let dismissed_inbox = [];
+  let updatedHint = null;
+  withChangeContext({ actor: req.actor }, () => {
+    const currentTask = db.prepare('SELECT * FROM tasks WHERE id = ?').get(hint.task_id);
+    if (currentTask && currentTask.status === 'open') {
+      const result = updateTaskRecord({
+        taskId: hint.task_id,
+        payload: { status: 'done', skip_worklog: true },
+        actor: req.actor,
+        allowCrossCase: true,
+        settledBy: 'user',
+        settledReason: hint.reason,
+        settledSourceEntity: hint.source_entity,
+        settledSourceId: hint.source_id,
+      });
+      task = result.task;
+      dismissed_inbox = result.dismissed_inbox;
+    } else if (currentTask) {
+      task = taskView(currentTask.id);
+    }
+    db.prepare(
+      "UPDATE task_reconcile_hints SET status = 'confirmed', decided_at = datetime('now','+8 hours') WHERE id = ? AND status = 'pending'"
+    ).run(hintId);
+    updatedHint = db.prepare('SELECT * FROM task_reconcile_hints WHERE id = ?').get(hintId);
+    audit(req.actor, 'confirm-reconcile-hint', 'task', hint.task_id, hint.reason);
+  });
+  res.json({ ok: true, hint: updatedHint, task, dismissed_inbox });
+});
+
+r.post('/reconcile-hints/:id/dismiss', (req, res) => {
+  const hintId = Number(req.params.id);
+  if (!Number.isInteger(hintId) || hintId <= 0) return res.status(400).json({ error: 'hint id 非法', code: 'hint_id_invalid' });
+  const hint = db.prepare('SELECT * FROM task_reconcile_hints WHERE id = ?').get(hintId);
+  if (!hint) return res.status(404).json({ error: '提示不存在', code: 'hint_not_found' });
+  if (hint.status !== 'pending') return res.status(409).json({ error: '该提示已处理', code: 'hint_decided' });
+  let updatedHint = null;
+  withChangeContext({ actor: req.actor }, () => {
+    db.prepare(
+      "UPDATE task_reconcile_hints SET status = 'dismissed', decided_at = datetime('now','+8 hours') WHERE id = ? AND status = 'pending'"
+    ).run(hintId);
+    updatedHint = db.prepare('SELECT * FROM task_reconcile_hints WHERE id = ?').get(hintId);
+    audit(req.actor, 'dismiss-reconcile-hint', 'task', hint.task_id, hint.reason);
+  });
+  res.json({ ok: true, hint: updatedHint });
 });
 
 // ---------- worklog ----------
