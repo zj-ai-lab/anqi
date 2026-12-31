@@ -189,6 +189,57 @@ try {
   await sleep(80);
   assert.equal(calls.length, 0, 'stop() 后不得触发待发防抖请求');
 
+  // 5) TOCTOU 回归：阶段重评在途期间案件切到新阶段，旧阶段返回必须被丢弃
+  const cRace = db.prepare(
+    "INSERT INTO cases (name, procedure, stage, status) VALUES ('阶段竞态测试案（虚构）', '一审', '已立案', 'active')"
+  ).run().lastInsertRowid;
+  const recRace = createSemanticReconciler({
+    database: db,
+    env: { DEEPSEEK_API_KEY: 'sk-unit-fake', DEEPSEEK_BASE_URL: 'https://mock.invalid' },
+    fetchFn: async () => {
+      db.prepare("UPDATE cases SET stage = '送达答辩' WHERE id = ?").run(cRace);
+      return jsonRes({
+        should_suggest: true,
+        title: '旧阶段已立案过时建议',
+        priority: 'normal',
+        basis: '旧阶段在途返回',
+      });
+    },
+  });
+  const raceOut = await recRace.runStageReevalNow({ caseId: cRace, oldStage: '诉前', newStage: '已立案' });
+  assert.equal(raceOut.skipped, 'stage_superseded');
+  assert.equal(db.prepare('SELECT COUNT(*) AS c FROM inbox WHERE case_id = ?').get(cRace).c, 0, '过期阶段重评不得写进新阶段收件箱');
+  recRace.stop();
+
+  // 6) 唯一索引回归：系统收起 FP_A -> 状态变化建活跃 FP_B -> 状态回退 FP_A，不得触发 SQLITE_CONSTRAINT_UNIQUE
+  const cRevert = db.prepare(
+    "INSERT INTO cases (name, procedure, stage, status) VALUES ('指纹回退测试案（虚构）', '一审', '已立案', 'active')"
+  ).run().lastInsertRowid;
+  const rA = enqueueLlmSuggestion({
+    caseId: cRevert,
+    payload: { title: '建议A', priority: 'normal', basis: '状态A' },
+    recommendation: { intent: 'case.next_action' },
+  });
+  assert.equal(rA.created, true);
+  db.prepare("UPDATE inbox SET status='declined', closed_by='system', decision_reason='AI 对账收起：临时完成' WHERE id=?").run(rA.item_id);
+  const tmpTask = db.prepare("INSERT INTO tasks (case_id, title, status) VALUES (?, '临时任务', 'open')").run(cRevert).lastInsertRowid;
+  const rB = enqueueLlmSuggestion({
+    caseId: cRevert,
+    payload: { title: '建议B', priority: 'normal', basis: '状态B' },
+    recommendation: { intent: 'case.next_action' },
+  });
+  assert.equal(rB.created, true);
+  db.prepare('DELETE FROM tasks WHERE id = ?').run(tmpTask);
+  const rRevert = enqueueLlmSuggestion({
+    caseId: cRevert,
+    payload: { title: '建议A刷新', priority: 'high', basis: '回退状态A' },
+    recommendation: { intent: 'case.next_action' },
+  });
+  assert.equal(rRevert.outcome, 'refreshed_after_state_change');
+  assert.equal(rRevert.item_id, rA.item_id, '回退到既有系统收起指纹应复开原行避免撞唯一键');
+  assert.equal(db.prepare('SELECT status, closed_by FROM inbox WHERE id=?').get(rA.item_id).status, 'pending');
+  assert.equal(db.prepare('SELECT status, closed_by FROM inbox WHERE id=?').get(rB.item_id).closed_by, 'system');
+
   console.log('  [A] unit tests passed');
 
   // ══════════════════ Part B: 真实 server.js + 回环 mock + SSE ══════════════════

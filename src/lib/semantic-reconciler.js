@@ -276,6 +276,10 @@ export function createSemanticReconciler({
     });
     if (!out) return { skipped: 'llm_empty' };
 
+    // TOCTOU 防护：异步模型返回后复查案件仍为 active，避免结案/搁置途中仍落库。
+    const latestCase = database.prepare('SELECT status FROM cases WHERE id = ?').get(normalizedCaseId);
+    if (!latestCase || latestCase.status !== 'active') return { skipped: 'case_inactive' };
+
     const validTaskIds = new Set(openTasks.map((t) => t.id));
     const validInboxIds = new Set(pendingInbox.map((i) => i.id));
     const taskMatches = Array.isArray(out.task_matches) ? out.task_matches : [];
@@ -464,6 +468,13 @@ export function createSemanticReconciler({
       maxTokens: 350,
     });
     if (!out || out.should_suggest !== true) return { suggested: false };
+
+    // TOCTOU 防护：模型请求在途期间若案件已切到更新阶段或非在办，直接放弃旧阶段的建议，
+    // 防止旧阶段建议被盖上新阶段指纹并挤掉新阶段的真正建议。
+    const latestCase = database.prepare('SELECT status, stage FROM cases WHERE id = ?').get(normalizedCaseId);
+    if (!latestCase || latestCase.status !== 'active' || latestCase.stage !== newStage) {
+      return { skipped: 'stage_superseded' };
+    }
 
     const title = String(out.title || '').trim().slice(0, 100);
     if (!title) return { suggested: false };

@@ -294,6 +294,38 @@ export function enqueueLlmSuggestion({ payload, sourceRef = '', caseId, recommen
           remembered.status === 'declined' ? 'declined_same_state' : 'decided_same_state'
         );
       }
+      // 案件回退到曾被系统收起的旧指纹：不能把 active 的 state_fingerprint 直接改过去（会撞唯一索引），
+      // 而是收起 active 并复开那条系统收起的原行。
+      const collidingSystemClosed = db.prepare(
+        `SELECT * FROM inbox
+          WHERE source=? AND kind=? AND case_id=? AND intent_key=? AND state_fingerprint=? AND id<>?
+            AND status='declined' AND closed_by='system'
+          ORDER BY id DESC LIMIT 1`
+      ).get(...scope, spec.stateFingerprint, active.id);
+      if (collidingSystemClosed) {
+        const summary = active.state_fingerprint
+          ? changeSummary(active.state_marker, spec.stateMarker)
+          : '已按当前案件状态刷新建议';
+        db.prepare(
+          `UPDATE inbox SET status='declined',closed_by='system',decision_reason='系统收起：案件状态回到既有建议快照',
+             snooze_until='',decided_at=datetime('now','+8 hours'),last_seen_at=datetime('now','+8 hours')
+           WHERE id=? AND status IN ('pending','snoozed')`
+        ).run(active.id);
+        db.prepare(
+          `UPDATE inbox
+              SET status='pending',closed_by='',decision_reason='',snooze_until='',decided_at='',
+                  payload=?,source_ref=?,stage=?,subject_entity=?,subject_entity_id=?,
+                  content_key=?,state_marker=?,change_summary=?,seen_count=seen_count+1,
+                  last_seen_at=datetime('now','+8 hours')
+            WHERE id=?`
+        ).run(
+          JSON.stringify(cleanPayload), sourceRef, spec.caseStage, spec.subjectEntity, spec.subjectEntityId,
+          contentKey, JSON.stringify(spec.stateMarker), summary, collidingSystemClosed.id
+        );
+        const reopened = db.prepare('SELECT * FROM inbox WHERE id=?').get(collidingSystemClosed.id);
+        audit(actor, 'inbox-refresh', 'inbox', reopened.id, `${spec.intentKey}:reopen_colliding_system_closed`);
+        return publicResult(reopened, 'refreshed_after_state_change', 'pending');
+      }
       const summary = active.state_fingerprint
         ? changeSummary(active.state_marker, spec.stateMarker)
         : '已按当前案件状态刷新建议';

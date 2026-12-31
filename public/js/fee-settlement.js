@@ -1193,12 +1193,14 @@ export async function openFeeSettlement({ fee, onChanged = null, runKind = null,
               msg += ` · 已收起 ${result.linkage.dismissed_inbox.length} 条催收建议`;
             }
             toast(msg);
-            // 撤销已落库；勾了「撤销后作废」就接着作废。作废失败不影响撤销结果，
-            // 款项停在待收，行上仍有「作废这笔律师费」可以再点。
+            // 撤销已落库；勾了「撤销后作废」就先收起结算弹层再作废，避免双弹层叠压且确保回调刷新待办与时间线。
             if (runKind === 'reversal' && controls.voidInput?.checked && result.fee) {
+              await onChanged?.();
+              modal.close(result);
               try {
-                await voidFee(result.fee, { reason: confirmBody.reason });
+                await voidFee(result.fee, { reason: confirmBody.reason, onChanged });
               } catch { /* api() 已提示原因 */ }
+              return;
             }
             await onChanged?.();
             modal.close(result);

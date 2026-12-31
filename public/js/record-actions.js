@@ -75,6 +75,7 @@ export function openBatchSettleTasksModal({
         toast(msg);
         modal.close(result);
         await onChanged?.(result);
+        document.dispatchEvent(new CustomEvent('anjian:changed'));
       } catch {
         doneBtn.disabled = false;
         dropBtn.disabled = false;
